@@ -18,6 +18,16 @@ repos:
       - id: mixed-line-ending
       - id: check-merge-conflict
 
+  # Ships its own shellcheck binary, so this needs no local install. Added
+  # after a real bug (a bare apostrophe inside a `${VAR:?message}` in
+  # wireguard/reconcile.sh silently broke bash's parser) that shellcheck
+  # would have caught - see control-plane/docs/wireguard-mesh.md §6.
+  - repo: https://github.com/koalaman/shellcheck-precommit
+    rev: v0.10.0
+    hooks:
+      - id: shellcheck
+        files: ^wireguard/.*\.sh$
+
   - repo: local
     hooks:
       - id: gleam-format-control-plane

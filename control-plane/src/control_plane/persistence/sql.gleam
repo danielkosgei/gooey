@@ -175,10 +175,15 @@ pub type CreateNodeRow {
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
-/// Register a node and return the full row.
+/// Register a node and return the full row. `id` and `mesh_ip` are
+/// supplied by the caller rather than defaulted in SQL: the overlay IP is
+/// deterministically derived from the node's id and its region's
+/// region_index (see control_plane/wireguard.gleam), so the id has to be
+/// chosen before the row exists in order to compute it.
 ///
 /// > 🐿️ This function was generated automatically using v4.7.0 of
 /// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
@@ -186,14 +191,16 @@ pub type CreateNodeRow {
 pub fn create_node(
   db: pog.Connection,
   arg_1: Uuid,
-  arg_2: String,
+  arg_2: Uuid,
   arg_3: String,
   arg_4: String,
   arg_5: String,
   arg_6: String,
-  arg_7: Int,
+  arg_7: String,
   arg_8: Int,
-  arg_9: String,
+  arg_9: Int,
+  arg_10: String,
+  arg_11: Int,
 ) -> Result(pog.Returned(CreateNodeRow), pog.QueryError) {
   let decoder = {
     use id <- decode.field(0, uuid_decoder())
@@ -216,6 +223,7 @@ pub fn create_node(
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
     use dist_cookie <- decode.field(13, decode.string)
+    use wg_listen_port <- decode.field(14, decode.int)
     decode.success(CreateNodeRow(
       id:,
       region_id:,
@@ -231,24 +239,31 @@ pub fn create_node(
       decommissioned_at:,
       created_at:,
       dist_cookie:,
+      wg_listen_port:,
     ))
   }
 
-  "-- Register a node and return the full row.
-insert into nodes (region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, dist_cookie)
-values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie;
+  "-- Register a node and return the full row. `id` and `mesh_ip` are
+-- supplied by the caller rather than defaulted in SQL: the overlay IP is
+-- deterministically derived from the node's id and its region's
+-- region_index (see control_plane/wireguard.gleam), so the id has to be
+-- chosen before the row exists in order to compute it.
+insert into nodes (id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, dist_cookie, wg_listen_port)
+values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie, wg_listen_port;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
-  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
   |> pog.parameter(pog.text(arg_3))
   |> pog.parameter(pog.text(arg_4))
   |> pog.parameter(pog.text(arg_5))
   |> pog.parameter(pog.text(arg_6))
-  |> pog.parameter(pog.int(arg_7))
+  |> pog.parameter(pog.text(arg_7))
   |> pog.parameter(pog.int(arg_8))
-  |> pog.parameter(pog.text(arg_9))
+  |> pog.parameter(pog.int(arg_9))
+  |> pog.parameter(pog.text(arg_10))
+  |> pog.parameter(pog.int(arg_11))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -350,12 +365,11 @@ returning id, org_id, name, created_at;
 /// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
 ///
 pub type CreateRegionRow {
-  CreateRegionRow(id: Uuid, name: String, provider: String)
+  CreateRegionRow(id: Uuid, name: String, provider: String, region_index: Int)
 }
 
-/// Create a region and return the full row.
-/// Supporting query: regions exist so node tests have a valid foreign key
-/// to point at; full region management belongs to a future infra task.
+/// Create a region and return the full row, including the region_index
+/// WireGuard overlay-IP assignment partitions on (see docs/wireguard-mesh.md).
 ///
 /// > 🐿️ This function was generated automatically using v4.7.0 of
 /// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
@@ -369,15 +383,15 @@ pub fn create_region(
     use id <- decode.field(0, uuid_decoder())
     use name <- decode.field(1, decode.string)
     use provider <- decode.field(2, decode.string)
-    decode.success(CreateRegionRow(id:, name:, provider:))
+    use region_index <- decode.field(3, decode.int)
+    decode.success(CreateRegionRow(id:, name:, provider:, region_index:))
   }
 
-  "-- Create a region and return the full row.
--- Supporting query: regions exist so node tests have a valid foreign key
--- to point at; full region management belongs to a future infra task.
+  "-- Create a region and return the full row, including the region_index
+-- WireGuard overlay-IP assignment partitions on (see docs/wireguard-mesh.md).
 insert into regions (name, provider)
 values ($1, $2)
-returning id, name, provider;
+returning id, name, provider, region_index;
 "
   |> pog.query
   |> pog.parameter(pog.text(arg_1))
@@ -537,6 +551,7 @@ pub type GetNodeByIdRow {
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
@@ -570,6 +585,7 @@ pub fn get_node_by_id(
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
     use dist_cookie <- decode.field(13, decode.string)
+    use wg_listen_port <- decode.field(14, decode.int)
     decode.success(GetNodeByIdRow(
       id:,
       region_id:,
@@ -585,11 +601,12 @@ pub fn get_node_by_id(
       decommissioned_at:,
       created_at:,
       dist_cookie:,
+      wg_listen_port:,
     ))
   }
 
   "-- Fetch a single node by id.
-select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie, wg_listen_port
 from nodes
 where id = $1;
 "
@@ -692,7 +709,7 @@ where id = $1;
 /// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
 ///
 pub type GetRegionByIdRow {
-  GetRegionByIdRow(id: Uuid, name: String, provider: String)
+  GetRegionByIdRow(id: Uuid, name: String, provider: String, region_index: Int)
 }
 
 /// Fetch a single region by id.
@@ -708,11 +725,12 @@ pub fn get_region_by_id(
     use id <- decode.field(0, uuid_decoder())
     use name <- decode.field(1, decode.string)
     use provider <- decode.field(2, decode.string)
-    decode.success(GetRegionByIdRow(id:, name:, provider:))
+    use region_index <- decode.field(3, decode.int)
+    decode.success(GetRegionByIdRow(id:, name:, provider:, region_index:))
   }
 
   "-- Fetch a single region by id.
-select id, name, provider
+select id, name, provider, region_index
 from regions
 where id = $1;
 "
@@ -807,6 +825,7 @@ pub type ListAllNodesRow {
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
@@ -841,6 +860,7 @@ pub fn list_all_nodes(
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
     use dist_cookie <- decode.field(13, decode.string)
+    use wg_listen_port <- decode.field(14, decode.int)
     decode.success(ListAllNodesRow(
       id:,
       region_id:,
@@ -856,13 +876,14 @@ pub fn list_all_nodes(
       decommissioned_at:,
       created_at:,
       dist_cookie:,
+      wg_listen_port:,
     ))
   }
 
   "-- List every registered node, regardless of region. Used by the
 -- clustering subsystem to reconcile its connections against the full
 -- fleet on boot (see control-plane/docs/clustering.md).
-select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie, wg_listen_port
 from nodes
 where decommissioned_at is null
 order by created_at desc;
@@ -894,6 +915,7 @@ pub type ListNodesForRegionRow {
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
@@ -927,6 +949,7 @@ pub fn list_nodes_for_region(
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
     use dist_cookie <- decode.field(13, decode.string)
+    use wg_listen_port <- decode.field(14, decode.int)
     decode.success(ListNodesForRegionRow(
       id:,
       region_id:,
@@ -942,11 +965,12 @@ pub fn list_nodes_for_region(
       decommissioned_at:,
       created_at:,
       dist_cookie:,
+      wg_listen_port:,
     ))
   }
 
   "-- List all nodes in a region.
-select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie, wg_listen_port
 from nodes
 where region_id = $1
 order by created_at desc;
@@ -1222,6 +1246,7 @@ pub type UpdateNodeHealthRow {
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
@@ -1256,6 +1281,7 @@ pub fn update_node_health(
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
     use dist_cookie <- decode.field(13, decode.string)
+    use wg_listen_port <- decode.field(14, decode.int)
     decode.success(UpdateNodeHealthRow(
       id:,
       region_id:,
@@ -1271,6 +1297,7 @@ pub fn update_node_health(
       decommissioned_at:,
       created_at:,
       dist_cookie:,
+      wg_listen_port:,
     ))
   }
 
@@ -1278,7 +1305,7 @@ pub fn update_node_health(
 update nodes
 set health_status = $2, last_heartbeat_at = (now() at time zone 'utc')
 where id = $1
-returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie;
+returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie, wg_listen_port;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(id)))

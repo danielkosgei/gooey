@@ -56,28 +56,28 @@ pub fn reconciles_added_and_removed_nodes_test() {
   let assert Ok(node_a) =
     nodes.create(
       conn,
-      region.id,
+      region,
       "manager-test-a",
       "manager-test-a@localhost",
       "key-a",
-      "10.0.0.101",
       "0.1.0",
       1000,
       2048,
       "cookie-a",
+      51_820,
     )
   let assert Ok(node_b) =
     nodes.create(
       conn,
-      region.id,
+      region,
       "manager-test-b",
       "manager-test-b@localhost",
       "key-b",
-      "10.0.0.102",
       "0.1.0",
       1000,
       2048,
       "cookie-b",
+      51_820,
     )
 
   let node_factory_name = process.new_name("manager_test_node_factory")

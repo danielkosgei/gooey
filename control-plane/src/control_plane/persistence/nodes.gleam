@@ -3,11 +3,14 @@
 
 import control_plane/persistence/error.{type PersistenceError}
 import control_plane/persistence/ids.{type NodeId, type RegionId, NodeId}
+import control_plane/persistence/regions.{type Region}
 import control_plane/persistence/sql
+import control_plane/wireguard
 import gleam/list
 import gleam/option.{type Option}
 import gleam/time/timestamp.{type Timestamp}
 import pog
+import youid/uuid
 
 pub type HealthStatus {
   Healthy
@@ -22,6 +25,9 @@ pub type Node {
     hostname: String,
     erlang_node_name: String,
     mesh_public_key: String,
+    /// The node's WireGuard overlay IP - deterministically derived from
+    /// its id and region (control_plane/wireguard.gleam), not a
+    /// caller-supplied value. See docs/wireguard-mesh.md.
     mesh_ip: String,
     agent_version: String,
     cpu_millicores: Int,
@@ -33,25 +39,34 @@ pub type Node {
     /// Per-node, not global: a leaked cookie only exposes this one node's
     /// connection, not the whole fleet's. See docs/clustering.md.
     dist_cookie: String,
+    wg_listen_port: Int,
   )
 }
 
+/// Registers a node. `mesh_ip` isn't a parameter here - it's computed
+/// from the freshly-generated id and `region.region_index` (see
+/// control_plane/wireguard.gleam), which is also why the id has to be
+/// generated client-side rather than left to `gen_random_uuid()`: the
+/// address needs to be known before the row is written.
 pub fn create(
   db: pog.Connection,
-  region_id: RegionId,
+  region: Region,
   hostname: String,
   erlang_node_name: String,
   mesh_public_key: String,
-  mesh_ip: String,
   agent_version: String,
   cpu_millicores: Int,
   memory_mb: Int,
   dist_cookie: String,
+  wg_listen_port: Int,
 ) -> Result(Node, PersistenceError) {
+  let id = uuid.v7()
+  let mesh_ip = wireguard.overlay_ip(region.region_index, NodeId(id))
   case
     sql.create_node(
       db,
-      region_id.uuid,
+      id,
+      region.id.uuid,
       hostname,
       erlang_node_name,
       mesh_public_key,
@@ -60,6 +75,7 @@ pub fn create(
       cpu_millicores,
       memory_mb,
       dist_cookie,
+      wg_listen_port,
     )
   {
     Ok(pog.Returned(_, [row])) -> Ok(from_create_row(row))
@@ -92,7 +108,8 @@ pub fn list_for_region(
 
 /// Every registered, non-decommissioned node, regardless of region. Used
 /// by the clustering subsystem to reconcile its connections against the
-/// full fleet (see docs/clustering.md).
+/// full fleet (see docs/clustering.md), and by the WireGuard mesh
+/// reconciler to build each node's peer list (see docs/wireguard-mesh.md).
 pub fn list_all(db: pog.Connection) -> Result(List(Node), PersistenceError) {
   case sql.list_all_nodes(db) {
     Ok(pog.Returned(_, rows)) -> Ok(list.map(rows, from_list_all_row))
@@ -145,6 +162,7 @@ fn from_create_row(row: sql.CreateNodeRow) -> Node {
     row.decommissioned_at,
     row.created_at,
     row.dist_cookie,
+    row.wg_listen_port,
   )
 }
 
@@ -164,6 +182,7 @@ fn from_get_row(row: sql.GetNodeByIdRow) -> Node {
     row.decommissioned_at,
     row.created_at,
     row.dist_cookie,
+    row.wg_listen_port,
   )
 }
 
@@ -183,6 +202,7 @@ fn from_list_row(row: sql.ListNodesForRegionRow) -> Node {
     row.decommissioned_at,
     row.created_at,
     row.dist_cookie,
+    row.wg_listen_port,
   )
 }
 
@@ -202,6 +222,7 @@ fn from_list_all_row(row: sql.ListAllNodesRow) -> Node {
     row.decommissioned_at,
     row.created_at,
     row.dist_cookie,
+    row.wg_listen_port,
   )
 }
 
@@ -221,5 +242,6 @@ fn from_update_row(row: sql.UpdateNodeHealthRow) -> Node {
     row.decommissioned_at,
     row.created_at,
     row.dist_cookie,
+    row.wg_listen_port,
   )
 }

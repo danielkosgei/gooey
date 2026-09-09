@@ -33,27 +33,27 @@ pub fn region_named(db: pog.Connection, name: String) -> Region {
 }
 
 /// A node with placeholder mesh/capacity fields - the caller only needs
-/// to care about `erlang_node_name`, `mesh_ip` and `dist_cookie` for most
-/// tests, so those are the ones exposed as arguments.
+/// to care about `erlang_node_name` and `dist_cookie` for most tests, so
+/// those are the ones exposed as arguments. `mesh_ip` is computed by
+/// `nodes.create` itself now (see docs/wireguard-mesh.md), not supplied.
 pub fn node(
   db: pog.Connection,
   region: Region,
   erlang_node_name: String,
-  mesh_ip: String,
   dist_cookie: String,
 ) -> Node {
   let assert Ok(node) =
     nodes.create(
       db,
-      region.id,
+      region,
       erlang_node_name,
       erlang_node_name,
       "test-mesh-public-key",
-      mesh_ip,
       "0.1.0",
       1000,
       2048,
       dist_cookie,
+      51_820,
     )
   node
 }

@@ -54,7 +54,7 @@ towards staying merged for now.
 |---|---|---|---|---|
 | Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | In progress | Org/project/app/deploy data model + Postgres persistence layer are implemented; scheduler, clustering, API are still placeholders. See its [README](control-plane/README.md). |
 | Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
-| Node agent | [`node-agent/`](node-agent/) | Rust | Placeholder | Runs on each worker node; receives placement decisions from the control plane and manages app processes locally. |
+| Node agent | [`node-agent/`](node-agent/) | Rust | Placeholder | Runs on each worker node; receives placement decisions from the control plane and manages app processes locally. Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
 | Web UI | [`web/`](web/) | Undecided | Placeholder | Dashboard for orgs/projects/apps/deploys. Stack not yet chosen — see [`web/README.md`](web/README.md). |
 
@@ -63,6 +63,12 @@ towards staying merged for now.
 up — no real behaviour yet. This is deliberate: it gives later work on
 each component an obvious home without guessing at boundaries that the
 real design tasks (data model, scheduler, auth) haven't settled yet.
+
+[`wireguard/`](wireguard/) isn't a component with its own toolchain like
+the ones above - it's a small set of standalone shell scripts (node
+keypair bootstrap + mesh reconciliation) prototyping logic that belongs
+in `node-agent/` once that's built. See its own README and
+[`control-plane/docs/wireguard-mesh.md`](control-plane/docs/wireguard-mesh.md).
 
 ## Prerequisites
 

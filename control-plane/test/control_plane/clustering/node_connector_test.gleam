@@ -60,6 +60,7 @@ fn fake_node(erlang_node_name: String, dist_cookie: String) -> PersistedNode {
     decommissioned_at: None,
     created_at: timestamp.system_time(),
     dist_cookie: dist_cookie,
+    wg_listen_port: 51_820,
   )
 }
 

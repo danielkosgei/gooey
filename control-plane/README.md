@@ -18,6 +18,10 @@ Gooey.
 - `src/control_plane/api.gleam` — control-plane API surface (placeholder).
 - `src/control_plane/persistence/` — Postgres-backed data-access layer
   (implemented; see below).
+- `src/control_plane/wireguard.gleam` — deterministic WireGuard overlay-IP
+  assignment (implemented; see below). The mesh automation itself is the
+  standalone [`wireguard/`](../wireguard/) prototype, not part of this
+  Gleam app.
 
 scheduling/build/api are currently no-op actors; they exist to give the
 supervision tree a stable shape before real behaviour lands.
@@ -32,6 +36,11 @@ supervision tree a stable shape before real behaviour lands.
   connectivity design: per-node cookies, hidden connections, why TLS
   distribution is deferred to the WireGuard mesh task, and the
   environment limitation that shaped how it's tested.
+- [`docs/wireguard-mesh.md`](docs/wireguard-mesh.md) — the WireGuard
+  overlay mesh design: full-mesh topology, per-node keypairs, deterministic
+  overlay-IP assignment, `wg syncconf`-based reconciliation, and the real
+  two-container verification that was run (handshake, ping, tcpdump,
+  node churn).
 
 ## Persistence layer
 
