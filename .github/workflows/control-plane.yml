@@ -1,12 +1,21 @@
-name: test
+name: control-plane
 
 on:
   push:
+    paths:
+      - "control-plane/**"
+      - ".github/workflows/control-plane.yml"
   pull_request:
+    paths:
+      - "control-plane/**"
+      - ".github/workflows/control-plane.yml"
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control-plane
     steps:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
@@ -17,8 +26,8 @@ jobs:
           # elixir-version: "1"
       - uses: actions/cache@v4
         with:
-          path: build
-          key: ${{ runner.os }}-gleam-${{ hashFiles('manifest.toml') }}
+          path: control-plane/build
+          key: ${{ runner.os }}-gleam-${{ hashFiles('control-plane/manifest.toml') }}
           restore-keys: |
             ${{ runner.os }}-gleam-
       - run: gleam deps download

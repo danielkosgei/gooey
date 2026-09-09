@@ -1,0 +1,70 @@
+# Shared formatting/linting for the Gooey mono-repo.
+#
+# Hooks are path-scoped (`files:`) so touching one component never runs
+# another component's toolchain — e.g. editing web/ doesn't invoke gleam or
+# cargo. `language: system` is used throughout because these hooks shell out
+# to each component's own toolchain (gleam, cargo) rather than pre-commit
+# managing a language runtime itself; install gleam and rustup per the root
+# README before running these hooks locally.
+#
+# Install once per clone: `pre-commit install`
+# Run across the whole repo on demand: `pre-commit run --all-files`
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: mixed-line-ending
+      - id: check-merge-conflict
+
+  - repo: local
+    hooks:
+      - id: gleam-format-control-plane
+        name: gleam format --check (control-plane)
+        language: system
+        entry: bash -c 'cd control-plane && gleam format --check src test'
+        files: ^control-plane/.*\.gleam$
+        pass_filenames: false
+
+      - id: cargo-fmt-edge-proxy
+        name: cargo fmt --check (edge-proxy)
+        language: system
+        entry: cargo fmt --manifest-path edge-proxy/Cargo.toml -- --check
+        files: ^edge-proxy/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy-edge-proxy
+        name: cargo clippy (edge-proxy)
+        language: system
+        entry: cargo clippy --manifest-path edge-proxy/Cargo.toml --all-targets -- -D warnings
+        files: ^edge-proxy/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-fmt-node-agent
+        name: cargo fmt --check (node-agent)
+        language: system
+        entry: cargo fmt --manifest-path node-agent/Cargo.toml -- --check
+        files: ^node-agent/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy-node-agent
+        name: cargo clippy (node-agent)
+        language: system
+        entry: cargo clippy --manifest-path node-agent/Cargo.toml --all-targets -- -D warnings
+        files: ^node-agent/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-fmt-cli
+        name: cargo fmt --check (cli)
+        language: system
+        entry: cargo fmt --manifest-path cli/Cargo.toml -- --check
+        files: ^cli/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy-cli
+        name: cargo clippy (cli)
+        language: system
+        entry: cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
+        files: ^cli/.*\.rs$
+        pass_filenames: false

@@ -1,4 +1,13 @@
-*.beam
-*.ez
-/build
-erl_crash.dump
+# Rust (edge-proxy/, node-agent/, cli/)
+/target/
+**/target/
+
+# Node/TypeScript (web/, once its stack is chosen)
+node_modules/
+dist/
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,27 +1,130 @@
 # gooey
 
-The Gooey control plane: a Gleam/OTP application responsible for
-clustering, deploy scheduling, build ingestion, and the control-plane API.
+Gooey is a small PaaS: users push a Gleam project and it gets built,
+scheduled onto a node, and exposed to the internet through an edge proxy.
+This repo is a **mono-repo** containing every Gooey component.
 
-## Layout
+## Topology decision: mono-repo
 
-- `src/gooey.gleam` — entry point; boots the top-level supervisor and blocks.
-- `src/control_plane/supervisor.gleam` — top-level `one_for_one` supervisor.
-- `src/control_plane/clustering.gleam` — distributed Erlang connectivity /
-  cluster membership (placeholder).
-- `src/control_plane/scheduling.gleam` — deploy scheduler and placement
-  engine (placeholder).
-- `src/control_plane/build.gleam` — Gleam project ingestion and build
-  orchestration (placeholder).
-- `src/control_plane/api.gleam` — control-plane API surface (placeholder).
+We're early — one component (`control-plane`) exists and the rest are
+still placeholders — so a mono-repo with one top-level directory per
+component is the pragmatic default: it's easiest to keep in sync while the
+architecture (protocols between control-plane and node-agent especially)
+is still moving, and it makes cross-component changes (e.g. a wire-protocol
+change touching `control-plane` and `node-agent` together) a single PR
+instead of a coordinated multi-repo release. This was a deliberate
+tradeoff for a small team at an early stage, not an assumption that it's
+the permanent answer — revisit it if/when a component's release cadence,
+build time, or ownership diverges enough that shared history and shared CI
+stop paying for themselves. Splitting a directory out to its own repo
+later is cheap; merging repos back together is not, so we're erring
+towards staying merged for now.
 
-These subsystem modules are currently no-op actors; they exist to give the
-supervision tree a stable shape before real behaviour lands.
+## Architecture
 
-## Development
+```
+                    ┌──────────────┐
+                    │  control-plane │
+                    │   (Gleam/OTP)  │
+                    └──────┬───────┘
+                           │ schedules deploys,
+                           │ distributed Erlang
+                           ▼
+   ┌────────┐        ┌──────────────┐        ┌────────────┐
+   │  cli   │──API──▶│              │◀──API──│  web (ui)  │
+   └────────┘        │ control-plane │        └────────────┘
+                      └──────┬───────┘
+                             │ placement decisions
+                             ▼
+                      ┌──────────────┐
+                      │  node-agent   │  (runs on every worker node)
+                      │    (Rust)     │
+                      └──────┬───────┘
+                             │ routes to running apps
+                             ▼
+                      ┌──────────────┐
+                      │  edge-proxy   │  (terminates public traffic)
+                      │    (Rust)     │
+                      └──────────────┘
+```
+
+## Components
+
+| Component | Directory | Language | Status | What it does |
+|---|---|---|---|---|
+| Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | Scaffolded | Org/project/app/deploy data model, scheduler, clustering, API. See its [README](control-plane/README.md). |
+| Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
+| Node agent | [`node-agent/`](node-agent/) | Rust | Placeholder | Runs on each worker node; receives placement decisions from the control plane and manages app processes locally. |
+| CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
+| Web UI | [`web/`](web/) | Undecided | Placeholder | Dashboard for orgs/projects/apps/deploys. Stack not yet chosen — see [`web/README.md`](web/README.md). |
+
+"Placeholder" means: the directory exists, the toolchain builds a
+`Hello, world!`-equivalent binary, and shared formatting/linting is wired
+up — no real behaviour yet. This is deliberate: it gives later work on
+each component an obvious home without guessing at boundaries that the
+real design tasks (data model, scheduler, auth) haven't settled yet.
+
+## Prerequisites
+
+- [Gleam](https://gleam.run/getting-started/installing/) 1.18.x and Erlang/OTP (for `control-plane/`)
+- [Rust](https://www.rust-lang.org/tools/install) via `rustup` (for `edge-proxy/`, `node-agent/`, `cli/`)
+- [pre-commit](https://pre-commit.com/#install) (for the shared git hooks below)
+
+## Quickstart
 
 ```sh
-gleam build # Compile the project
-gleam run   # Run the project
-gleam test  # Run the tests
+git clone <this-repo> gooey && cd gooey
+
+# Install the shared git hooks (formatting/linting, run automatically on commit)
+pre-commit install
+
+# Build & test every component that exists today
+(cd control-plane && gleam build && gleam test)
+(cd edge-proxy && cargo build && cargo test)
+(cd node-agent && cargo build && cargo test)
+(cd cli && cargo build && cargo test)
 ```
+
+## Per-component commands
+
+### control-plane (Gleam)
+
+```sh
+cd control-plane
+gleam build             # compile
+gleam test               # run tests
+gleam run                # run the app
+gleam format --check src test  # check formatting (gleam format to fix)
+```
+
+### edge-proxy, node-agent, cli (Rust)
+
+Same commands for each, run from that component's directory:
+
+```sh
+cargo build               # compile
+cargo test                 # run tests
+cargo fmt -- --check       # check formatting (cargo fmt to fix)
+cargo clippy --all-targets -- -D warnings  # lint
+```
+
+### web
+
+Not yet built — see [`web/README.md`](web/README.md).
+
+## Shared tooling
+
+- **Formatting**: each component uses its own native formatter
+  (`gleam format` for Gleam, `cargo fmt` for Rust). There is no single
+  cross-language formatter — that's expected in a mixed-language
+  mono-repo.
+- **Pre-commit hooks** (`.pre-commit-config.yaml`): run the formatter/linter
+  for whichever component's files you actually touched, plus a few
+  language-agnostic checks (trailing whitespace, merge conflict markers).
+  Hooks are path-scoped so editing `cli/` never triggers `control-plane/`'s
+  or `edge-proxy/`'s checks. Run `pre-commit install` once per clone, or
+  `pre-commit run --all-files` to check everything on demand.
+- **CI**: each component gets its own path-scoped workflow under
+  `.github/workflows/` (only `control-plane.yml` exists so far, since it's
+  the only component with real CI needs yet). Wiring up the rest, and any
+  cross-repo CI concerns, is tracked separately.
