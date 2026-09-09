@@ -9,8 +9,8 @@ Gooey.
 
 - `src/gooey.gleam` — entry point; boots the top-level supervisor and blocks.
 - `src/control_plane/supervisor.gleam` — top-level `one_for_one` supervisor.
-- `src/control_plane/clustering.gleam` — distributed Erlang connectivity /
-  cluster membership (placeholder).
+- `src/control_plane/clustering/` — distributed Erlang connectivity to
+  registered data-plane nodes (implemented; see below).
 - `src/control_plane/scheduling.gleam` — deploy scheduler and placement
   engine (placeholder).
 - `src/control_plane/build.gleam` — Gleam project ingestion and build
@@ -19,9 +19,8 @@ Gooey.
 - `src/control_plane/persistence/` — Postgres-backed data-access layer
   (implemented; see below).
 
-The four subsystem modules above (clustering/scheduling/build/api) are
-currently no-op actors; they exist to give the supervision tree a stable
-shape before real behaviour lands.
+scheduling/build/api are currently no-op actors; they exist to give the
+supervision tree a stable shape before real behaviour lands.
 
 ## Design docs
 
@@ -29,6 +28,10 @@ shape before real behaviour lands.
   schema (organizations, projects, applications, releases, placements,
   instances, nodes, regions), validated against the hot-upgrade,
   autoscaling, and cross-region-state workflows.
+- [`docs/clustering.md`](docs/clustering.md) — the distributed-Erlang
+  connectivity design: per-node cookies, hidden connections, why TLS
+  distribution is deferred to the WireGuard mesh task, and the
+  environment limitation that shaped how it's tested.
 
 ## Persistence layer
 
@@ -71,6 +74,24 @@ database between runs and can't leave rows behind - see
 If you change the schema: add a new migration (`gleam run -m cigogne new --name <name>`,
 fill in its `up`/`down` sections), apply it (`gleam run -m cigogne all`),
 then regenerate the typed queries (`gleam run -m squirrel`).
+
+## Clustering
+
+Distributed-Erlang connectivity from the control plane to registered
+data-plane nodes. See [`docs/clustering.md`](docs/clustering.md) for the
+design and its deliberately deferred concerns.
+
+- `src/control_plane/clustering/node_connector.gleam` — one actor per
+  node, owning that node's connect/monitor/backoff state machine.
+- `src/control_plane/clustering/manager.gleam` — starts/stops connectors
+  by reconciling against `nodes.list_all`, and answers status queries.
+- `src/control_plane/clustering.gleam` — wires the two together (plus a
+  `factory_supervisor` for dynamically starting connectors) into one
+  `ChildSpecification` for the top-level supervisor.
+
+`test/control_plane/clustering/node_connector_test.gleam`'s own doc
+comment explains why those tests inject a fake connect function instead
+of using real BEAM peer nodes, and what that does and doesn't prove.
 
 ## Development
 

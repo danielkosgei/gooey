@@ -174,6 +174,7 @@ pub type CreateNodeRow {
     last_heartbeat_at: Option(Timestamp),
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
+    dist_cookie: String,
   )
 }
 
@@ -192,6 +193,7 @@ pub fn create_node(
   arg_6: String,
   arg_7: Int,
   arg_8: Int,
+  arg_9: String,
 ) -> Result(pog.Returned(CreateNodeRow), pog.QueryError) {
   let decoder = {
     use id <- decode.field(0, uuid_decoder())
@@ -213,6 +215,7 @@ pub fn create_node(
       decode.optional(pog.timestamp_decoder()),
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
+    use dist_cookie <- decode.field(13, decode.string)
     decode.success(CreateNodeRow(
       id:,
       region_id:,
@@ -227,13 +230,14 @@ pub fn create_node(
       last_heartbeat_at:,
       decommissioned_at:,
       created_at:,
+      dist_cookie:,
     ))
   }
 
   "-- Register a node and return the full row.
-insert into nodes (region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb)
-values ($1, $2, $3, $4, $5, $6, $7, $8)
-returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at;
+insert into nodes (region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, dist_cookie)
+values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
@@ -244,6 +248,7 @@ returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, a
   |> pog.parameter(pog.text(arg_6))
   |> pog.parameter(pog.int(arg_7))
   |> pog.parameter(pog.int(arg_8))
+  |> pog.parameter(pog.text(arg_9))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -531,6 +536,7 @@ pub type GetNodeByIdRow {
     last_heartbeat_at: Option(Timestamp),
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
+    dist_cookie: String,
   )
 }
 
@@ -563,6 +569,7 @@ pub fn get_node_by_id(
       decode.optional(pog.timestamp_decoder()),
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
+    use dist_cookie <- decode.field(13, decode.string)
     decode.success(GetNodeByIdRow(
       id:,
       region_id:,
@@ -577,11 +584,12 @@ pub fn get_node_by_id(
       last_heartbeat_at:,
       decommissioned_at:,
       created_at:,
+      dist_cookie:,
     ))
   }
 
   "-- Fetch a single node by id.
-select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
 from nodes
 where id = $1;
 "
@@ -777,6 +785,93 @@ where id = $1;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_all_nodes` query
+/// defined in `./src/control_plane/persistence/sql/list_all_nodes.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListAllNodesRow {
+  ListAllNodesRow(
+    id: Uuid,
+    region_id: Uuid,
+    hostname: String,
+    erlang_node_name: String,
+    mesh_public_key: String,
+    mesh_ip: String,
+    agent_version: String,
+    cpu_millicores: Int,
+    memory_mb: Int,
+    health_status: NodeHealthStatus,
+    last_heartbeat_at: Option(Timestamp),
+    decommissioned_at: Option(Timestamp),
+    created_at: Timestamp,
+    dist_cookie: String,
+  )
+}
+
+/// List every registered node, regardless of region. Used by the
+/// clustering subsystem to reconcile its connections against the full
+/// fleet on boot (see control-plane/docs/clustering.md).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_all_nodes(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListAllNodesRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use region_id <- decode.field(1, uuid_decoder())
+    use hostname <- decode.field(2, decode.string)
+    use erlang_node_name <- decode.field(3, decode.string)
+    use mesh_public_key <- decode.field(4, decode.string)
+    use mesh_ip <- decode.field(5, decode.string)
+    use agent_version <- decode.field(6, decode.string)
+    use cpu_millicores <- decode.field(7, decode.int)
+    use memory_mb <- decode.field(8, decode.int)
+    use health_status <- decode.field(9, node_health_status_decoder())
+    use last_heartbeat_at <- decode.field(
+      10,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    use decommissioned_at <- decode.field(
+      11,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    use created_at <- decode.field(12, pog.timestamp_decoder())
+    use dist_cookie <- decode.field(13, decode.string)
+    decode.success(ListAllNodesRow(
+      id:,
+      region_id:,
+      hostname:,
+      erlang_node_name:,
+      mesh_public_key:,
+      mesh_ip:,
+      agent_version:,
+      cpu_millicores:,
+      memory_mb:,
+      health_status:,
+      last_heartbeat_at:,
+      decommissioned_at:,
+      created_at:,
+      dist_cookie:,
+    ))
+  }
+
+  "-- List every registered node, regardless of region. Used by the
+-- clustering subsystem to reconcile its connections against the full
+-- fleet on boot (see control-plane/docs/clustering.md).
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
+from nodes
+where decommissioned_at is null
+order by created_at desc;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_nodes_for_region` query
 /// defined in `./src/control_plane/persistence/sql/list_nodes_for_region.sql`.
 ///
@@ -798,6 +893,7 @@ pub type ListNodesForRegionRow {
     last_heartbeat_at: Option(Timestamp),
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
+    dist_cookie: String,
   )
 }
 
@@ -830,6 +926,7 @@ pub fn list_nodes_for_region(
       decode.optional(pog.timestamp_decoder()),
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
+    use dist_cookie <- decode.field(13, decode.string)
     decode.success(ListNodesForRegionRow(
       id:,
       region_id:,
@@ -844,11 +941,12 @@ pub fn list_nodes_for_region(
       last_heartbeat_at:,
       decommissioned_at:,
       created_at:,
+      dist_cookie:,
     ))
   }
 
   "-- List all nodes in a region.
-select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at
+select id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie
 from nodes
 where region_id = $1
 order by created_at desc;
@@ -1123,6 +1221,7 @@ pub type UpdateNodeHealthRow {
     last_heartbeat_at: Option(Timestamp),
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
+    dist_cookie: String,
   )
 }
 
@@ -1156,6 +1255,7 @@ pub fn update_node_health(
       decode.optional(pog.timestamp_decoder()),
     )
     use created_at <- decode.field(12, pog.timestamp_decoder())
+    use dist_cookie <- decode.field(13, decode.string)
     decode.success(UpdateNodeHealthRow(
       id:,
       region_id:,
@@ -1170,6 +1270,7 @@ pub fn update_node_health(
       last_heartbeat_at:,
       decommissioned_at:,
       created_at:,
+      dist_cookie:,
     ))
   }
 
@@ -1177,7 +1278,7 @@ pub fn update_node_health(
 update nodes
 set health_status = $2, last_heartbeat_at = (now() at time zone 'utc')
 where id = $1
-returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at;
+returning id, region_id, hostname, erlang_node_name, mesh_public_key, mesh_ip, agent_version, cpu_millicores, memory_mb, health_status, last_heartbeat_at, decommissioned_at, created_at, dist_cookie;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(id)))

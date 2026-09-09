@@ -30,6 +30,9 @@ pub type Node {
     last_heartbeat_at: Option(Timestamp),
     decommissioned_at: Option(Timestamp),
     created_at: Timestamp,
+    /// Per-node, not global: a leaked cookie only exposes this one node's
+    /// connection, not the whole fleet's. See docs/clustering.md.
+    dist_cookie: String,
   )
 }
 
@@ -43,6 +46,7 @@ pub fn create(
   agent_version: String,
   cpu_millicores: Int,
   memory_mb: Int,
+  dist_cookie: String,
 ) -> Result(Node, PersistenceError) {
   case
     sql.create_node(
@@ -55,6 +59,7 @@ pub fn create(
       agent_version,
       cpu_millicores,
       memory_mb,
+      dist_cookie,
     )
   {
     Ok(pog.Returned(_, [row])) -> Ok(from_create_row(row))
@@ -81,6 +86,16 @@ pub fn list_for_region(
 ) -> Result(List(Node), PersistenceError) {
   case sql.list_nodes_for_region(db, region_id.uuid) {
     Ok(pog.Returned(_, rows)) -> Ok(list.map(rows, from_list_row))
+    Error(err) -> Error(error.from_query_error(err))
+  }
+}
+
+/// Every registered, non-decommissioned node, regardless of region. Used
+/// by the clustering subsystem to reconcile its connections against the
+/// full fleet (see docs/clustering.md).
+pub fn list_all(db: pog.Connection) -> Result(List(Node), PersistenceError) {
+  case sql.list_all_nodes(db) {
+    Ok(pog.Returned(_, rows)) -> Ok(list.map(rows, from_list_all_row))
     Error(err) -> Error(error.from_query_error(err))
   }
 }
@@ -129,6 +144,7 @@ fn from_create_row(row: sql.CreateNodeRow) -> Node {
     row.last_heartbeat_at,
     row.decommissioned_at,
     row.created_at,
+    row.dist_cookie,
   )
 }
 
@@ -147,6 +163,7 @@ fn from_get_row(row: sql.GetNodeByIdRow) -> Node {
     row.last_heartbeat_at,
     row.decommissioned_at,
     row.created_at,
+    row.dist_cookie,
   )
 }
 
@@ -165,6 +182,26 @@ fn from_list_row(row: sql.ListNodesForRegionRow) -> Node {
     row.last_heartbeat_at,
     row.decommissioned_at,
     row.created_at,
+    row.dist_cookie,
+  )
+}
+
+fn from_list_all_row(row: sql.ListAllNodesRow) -> Node {
+  Node(
+    NodeId(row.id),
+    ids.RegionId(row.region_id),
+    row.hostname,
+    row.erlang_node_name,
+    row.mesh_public_key,
+    row.mesh_ip,
+    row.agent_version,
+    row.cpu_millicores,
+    row.memory_mb,
+    from_sql_health(row.health_status),
+    row.last_heartbeat_at,
+    row.decommissioned_at,
+    row.created_at,
+    row.dist_cookie,
   )
 }
 
@@ -183,5 +220,6 @@ fn from_update_row(row: sql.UpdateNodeHealthRow) -> Node {
     row.last_heartbeat_at,
     row.decommissioned_at,
     row.created_at,
+    row.dist_cookie,
   )
 }

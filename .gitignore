@@ -11,3 +11,7 @@ dist/
 .vscode/
 .idea/
 *.swp
+
+# Erlang/Gleam - can land at the repo root when a distributed-Erlang test
+# node crashes, not just inside control-plane/
+erl_crash.dump

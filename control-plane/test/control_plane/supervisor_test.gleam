@@ -1,8 +1,15 @@
+import control_plane/clustering
 import control_plane/supervisor
 import gleam/erlang/process
 
 pub fn starts_test() {
   let db_pool_name = process.new_name("supervisor_test_db")
-  let assert Ok(started) = supervisor.start(db_pool_name)
+  let clustering_names =
+    clustering.Names(
+      db_pool: db_pool_name,
+      node_factory: process.new_name("supervisor_test_node_factory"),
+      manager: process.new_name("supervisor_test_cluster_manager"),
+    )
+  let assert Ok(started) = supervisor.start(db_pool_name, clustering_names)
   process.send_exit(started.pid)
 }
