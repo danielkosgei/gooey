@@ -20,6 +20,14 @@ Gooey.
 These subsystem modules are currently no-op actors; they exist to give the
 supervision tree a stable shape before real behaviour lands.
 
+## Design docs
+
+- [`docs/data-model.md`](docs/data-model.md) — orgs/projects/apps/deploys
+  schema (organizations, projects, applications, releases, placements,
+  instances, nodes, regions), validated against the hot-upgrade,
+  autoscaling, and cross-region-state workflows. Design only — not yet
+  implemented.
+
 ## Development
 
 ```sh
