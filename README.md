@@ -52,7 +52,7 @@ towards staying merged for now.
 
 | Component | Directory | Language | Status | What it does |
 |---|---|---|---|---|
-| Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | Scaffolded | Org/project/app/deploy data model, scheduler, clustering, API. See its [README](control-plane/README.md). |
+| Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | In progress | Org/project/app/deploy data model + Postgres persistence layer are implemented; scheduler, clustering, API are still placeholders. See its [README](control-plane/README.md). |
 | Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
 | Node agent | [`node-agent/`](node-agent/) | Rust | Placeholder | Runs on each worker node; receives placement decisions from the control plane and manages app processes locally. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
@@ -67,6 +67,7 @@ real design tasks (data model, scheduler, auth) haven't settled yet.
 ## Prerequisites
 
 - [Gleam](https://gleam.run/getting-started/installing/) 1.18.x and Erlang/OTP (for `control-plane/`)
+- [Docker](https://docs.docker.com/get-docker/) and Docker Compose (runs `control-plane/`'s Postgres for local dev/tests)
 - [Rust](https://www.rust-lang.org/tools/install) via `rustup` (for `edge-proxy/`, `node-agent/`, `cli/`)
 - [pre-commit](https://pre-commit.com/#install) (for the shared git hooks below)
 
@@ -79,7 +80,9 @@ git clone <this-repo> gooey && cd gooey
 pre-commit install
 
 # Build & test every component that exists today
-(cd control-plane && gleam build && gleam test)
+(cd control-plane && docker compose up -d && \
+  export DATABASE_URL=postgres://gooey:gooey@localhost:5433/gooey && \
+  gleam run -m cigogne all && gleam build && gleam test)
 (cd edge-proxy && cargo build && cargo test)
 (cd node-agent && cargo build && cargo test)
 (cd cli && cargo build && cargo test)
@@ -88,6 +91,10 @@ pre-commit install
 ## Per-component commands
 
 ### control-plane (Gleam)
+
+Needs Postgres for `gleam test`/`gleam run` (not for `gleam build`) - see
+[`control-plane/README.md`](control-plane/README.md#persistence-layer) for
+the one-time `docker compose up` + migrate setup.
 
 ```sh
 cd control-plane

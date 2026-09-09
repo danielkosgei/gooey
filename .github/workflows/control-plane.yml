@@ -16,6 +16,25 @@ jobs:
     defaults:
       run:
         working-directory: control-plane
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gooey
+          POSTGRES_PASSWORD: gooey
+          POSTGRES_DB: gooey
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gooey -d gooey"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://gooey:gooey@localhost:5432/gooey
+      # Each test starts its own small pool (see test_support.gleam) - many
+      # of those in one CI run adds up faster than local dev notices.
+      DATABASE_POOL_SIZE: "2"
     steps:
       - uses: actions/checkout@v7
       - uses: erlef/setup-beam@v1
@@ -32,5 +51,7 @@ jobs:
             ${{ runner.os }}-gleam-
       - run: gleam deps download
       - run: gleam build
+      - run: gleam run -m cigogne all
+      - run: gleam run -m squirrel check
       - run: gleam test
       - run: gleam format --check src test
