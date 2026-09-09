@@ -1,0 +1,488 @@
+//! The per-host registry of VMs: start/stop/status, and the bookkeeping
+//! that turns a process exit event into an updated status. This is the
+//! `simple_one_for_one`-style dynamic supervisor the task brief asks
+//! for, built with plain Rust concurrency primitives rather than OTP -
+//! see docs/design.md for why (this agent is a Rust process, not a BEAM
+//! node).
+//!
+//! How a VM actually gets launched is behind the `Launcher` trait so
+//! this module's own bookkeeping (registry state, status transitions,
+//! exit handling) can be tested without a real `firecracker` binary,
+//! `/dev/kvm`, or root - none of which this sandbox has (see
+//! docs/design.md). `FirecrackerLauncher` is the real production
+//! implementation; tests use fakes.
+
+use crate::firecracker;
+use crate::image_cache::{ImageCache, ImageKind};
+use crate::network;
+use crate::process::{self, ProcessEvent, ProcessHandle};
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct VmConfig {
+    pub vm_id: String,
+    pub kernel_source: String,
+    pub kernel_sha256: String,
+    pub rootfs_source: String,
+    pub rootfs_sha256: String,
+    pub vcpu_count: u32,
+    pub mem_size_mib: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmStatus {
+    Starting,
+    Running,
+    Stopping,
+    Stopped,
+    Crashed(String),
+}
+
+#[derive(Debug)]
+pub enum VmError {
+    AlreadyExists(String),
+    NotFound(String),
+    Launch(String),
+    Io(String),
+}
+
+impl fmt::Display for VmError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VmError::AlreadyExists(id) => write!(f, "a VM with id {id} is already registered"),
+            VmError::NotFound(id) => write!(f, "no VM with id {id}"),
+            VmError::Launch(reason) => write!(f, "failed to launch: {reason}"),
+            VmError::Io(reason) => write!(f, "I/O error: {reason}"),
+        }
+    }
+}
+
+/// How a VM's OS process actually gets started. Production code should
+/// use `FirecrackerLauncher`; tests inject a fake (see the module doc
+/// comment for why).
+pub trait Launcher: Send + Sync {
+    fn launch(
+        &self,
+        config: &VmConfig,
+        on_exit: Sender<ProcessEvent>,
+    ) -> Result<ProcessHandle, String>;
+
+    /// Called after the VM's process has exited/been stopped, to release
+    /// anything `launch` acquired (tap device, etc). Not called if
+    /// `launch` itself failed - the launcher is responsible for
+    /// cleaning up after its own failed attempts before returning.
+    fn cleanup(&self, _vm_id: &str) {}
+}
+
+struct VmRecord {
+    status: VmStatus,
+    handle: Option<ProcessHandle>,
+}
+
+pub struct VmManager {
+    vms: Arc<Mutex<HashMap<String, VmRecord>>>,
+    launcher: Arc<dyn Launcher>,
+    event_tx: Sender<ProcessEvent>,
+}
+
+impl VmManager {
+    pub fn new(launcher: Arc<dyn Launcher>) -> Self {
+        let vms: Arc<Mutex<HashMap<String, VmRecord>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (event_tx, event_rx) = mpsc::channel::<ProcessEvent>();
+
+        let vms_for_thread = Arc::clone(&vms);
+        let launcher_for_thread = Arc::clone(&launcher);
+        thread::spawn(move || {
+            for event in event_rx {
+                match event {
+                    ProcessEvent::Exited { id, success, code } => {
+                        let currently_stopping = {
+                            let mut vms = vms_for_thread.lock().unwrap();
+                            let was_stopping = vms
+                                .get(&id)
+                                .map(|r| r.status == VmStatus::Stopping)
+                                .unwrap_or(false);
+                            if let Some(record) = vms.get_mut(&id) {
+                                record.status = if was_stopping || success {
+                                    VmStatus::Stopped
+                                } else {
+                                    VmStatus::Crashed(format!(
+                                        "process exited unexpectedly (code {code:?})"
+                                    ))
+                                };
+                                record.handle = None;
+                            }
+                            was_stopping
+                        };
+                        let _ = currently_stopping;
+                        launcher_for_thread.cleanup(&id);
+                    }
+                }
+            }
+        });
+
+        VmManager {
+            vms,
+            launcher,
+            event_tx,
+        }
+    }
+
+    pub fn start_vm(&self, config: VmConfig) -> Result<(), VmError> {
+        {
+            let mut vms = self.vms.lock().unwrap();
+            if vms.contains_key(&config.vm_id) {
+                return Err(VmError::AlreadyExists(config.vm_id));
+            }
+            vms.insert(
+                config.vm_id.clone(),
+                VmRecord {
+                    status: VmStatus::Starting,
+                    handle: None,
+                },
+            );
+        }
+
+        match self.launcher.launch(&config, self.event_tx.clone()) {
+            Ok(handle) => {
+                let mut vms = self.vms.lock().unwrap();
+                if let Some(record) = vms.get_mut(&config.vm_id) {
+                    record.status = VmStatus::Running;
+                    record.handle = Some(handle);
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                self.vms.lock().unwrap().remove(&config.vm_id);
+                Err(VmError::Launch(reason))
+            }
+        }
+    }
+
+    /// Graceful by default (`SIGTERM`); `force: true` skips straight to
+    /// `SIGKILL`. A VM that's already stopped/crashed is not an error to
+    /// "stop" again - the end state is the same either way.
+    pub fn stop_vm(&self, vm_id: &str, force: bool) -> Result<(), VmError> {
+        let handle = {
+            let mut vms = self.vms.lock().unwrap();
+            let record = vms
+                .get_mut(vm_id)
+                .ok_or_else(|| VmError::NotFound(vm_id.to_string()))?;
+            record.status = VmStatus::Stopping;
+            record.handle.take()
+        };
+
+        match handle {
+            Some(handle) => {
+                let result = if force {
+                    handle.kill()
+                } else {
+                    handle.terminate()
+                };
+                result.map_err(|e| VmError::Io(e.to_string()))
+            }
+            // No process handle: either already stopped/crashed, or a
+            // stop is already in flight. Either way, nothing more to do.
+            None => Ok(()),
+        }
+    }
+
+    pub fn status(&self, vm_id: &str) -> Option<VmStatus> {
+        self.vms
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(|r| r.status.clone())
+    }
+
+    pub fn list(&self) -> Vec<(String, VmStatus)> {
+        self.vms
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, record)| (id.clone(), record.status.clone()))
+            .collect()
+    }
+}
+
+/// The real launcher: fetches/verifies images, creates a tap device,
+/// spawns `firecracker`, and drives its API to configure and start the
+/// VM. See docs/design.md for the startup sequence and the addressing
+/// scheme `network::tap_addresses` implements.
+pub struct FirecrackerLauncher {
+    pub firecracker_binary: String,
+    pub runtime_dir: PathBuf,
+    pub image_cache: ImageCache,
+    pub node_id: String,
+    pub api_ready_timeout: Duration,
+}
+
+impl Launcher for FirecrackerLauncher {
+    fn launch(
+        &self,
+        config: &VmConfig,
+        on_exit: Sender<ProcessEvent>,
+    ) -> Result<ProcessHandle, String> {
+        let kernel_path = self
+            .image_cache
+            .ensure_cached(
+                ImageKind::Kernel,
+                &config.kernel_source,
+                &config.kernel_sha256,
+            )
+            .map_err(|e| format!("kernel image: {e}"))?;
+        let rootfs_path = self
+            .image_cache
+            .ensure_cached(
+                ImageKind::Rootfs,
+                &config.rootfs_source,
+                &config.rootfs_sha256,
+            )
+            .map_err(|e| format!("rootfs image: {e}"))?;
+
+        let tap_name = tap_name_for(&config.vm_id);
+        let addresses = network::tap_addresses(&self.node_id, &config.vm_id);
+        network::create_tap(&tap_name, &addresses.host_cidr).map_err(|e| e.to_string())?;
+
+        let socket_path = firecracker::default_socket_path(&self.runtime_dir, &config.vm_id);
+        let _ = std::fs::remove_file(&socket_path);
+
+        let args = vec![
+            "--api-sock".to_string(),
+            socket_path.display().to_string(),
+            "--id".to_string(),
+            config.vm_id.clone(),
+        ];
+
+        let handle = match process::spawn_and_monitor(
+            &self.firecracker_binary,
+            &args,
+            config.vm_id.clone(),
+            on_exit,
+        ) {
+            Ok(handle) => handle,
+            Err(e) => {
+                let _ = network::delete_tap(&tap_name);
+                return Err(format!("failed to spawn firecracker: {e}"));
+            }
+        };
+
+        if let Err(e) = self.configure_and_start(
+            &socket_path,
+            config,
+            &tap_name,
+            &addresses.guest_ip,
+            &kernel_path,
+            &rootfs_path,
+        ) {
+            let _ = handle.kill();
+            let _ = network::delete_tap(&tap_name);
+            return Err(e.to_string());
+        }
+
+        Ok(handle)
+    }
+
+    fn cleanup(&self, vm_id: &str) {
+        let _ = network::delete_tap(&tap_name_for(vm_id));
+        let _ = std::fs::remove_file(firecracker::default_socket_path(&self.runtime_dir, vm_id));
+    }
+}
+
+impl FirecrackerLauncher {
+    #[allow(clippy::too_many_arguments)]
+    fn configure_and_start(
+        &self,
+        socket_path: &std::path::Path,
+        config: &VmConfig,
+        tap_name: &str,
+        guest_ip: &str,
+        kernel_path: &std::path::Path,
+        rootfs_path: &std::path::Path,
+    ) -> Result<(), firecracker::ClientError> {
+        let client = firecracker::Client::new(socket_path);
+        client.wait_until_ready(self.api_ready_timeout)?;
+        client.set_boot_source(
+            &kernel_path.display().to_string(),
+            &format!("console=ttyS0 reboot=k panic=1 ip={guest_ip}::255.255.255.252::eth0:off"),
+        )?;
+        client.set_drive("rootfs", &rootfs_path.display().to_string(), true, false)?;
+        client.set_machine_config(config.vcpu_count, config.mem_size_mib)?;
+        client.set_network_interface("eth0", tap_name)?;
+        client.start_instance()?;
+        Ok(())
+    }
+}
+
+/// Tap device names are capped at `IFNAMSIZ` (16 bytes on Linux,
+/// including the null terminator) - a raw vm_id (a UUID) doesn't fit, so
+/// this truncates to a short deterministic slice instead.
+fn tap_name_for(vm_id: &str) -> String {
+    let short: String = vm_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    format!("tap{short}")
+}
+
+#[cfg(test)]
+pub mod test_support {
+    use super::*;
+
+    /// Spawns a real (but harmless) OS process in place of firecracker,
+    /// so `VmManager`'s own bookkeeping - registry state, status
+    /// transitions on start/stop/crash - can be tested against real
+    /// process supervision without needing firecracker, `/dev/kvm`, or
+    /// root.
+    pub struct FakeLauncher {
+        pub binary: String,
+        pub args: Vec<String>,
+    }
+
+    impl Default for FakeLauncher {
+        fn default() -> Self {
+            FakeLauncher {
+                binary: "sleep".to_string(),
+                args: vec!["30".to_string()],
+            }
+        }
+    }
+
+    impl Launcher for FakeLauncher {
+        fn launch(
+            &self,
+            config: &VmConfig,
+            on_exit: Sender<ProcessEvent>,
+        ) -> Result<ProcessHandle, String> {
+            process::spawn_and_monitor(&self.binary, &self.args, config.vm_id.clone(), on_exit)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub struct FailingLauncher;
+
+    impl Launcher for FailingLauncher {
+        fn launch(
+            &self,
+            _config: &VmConfig,
+            _on_exit: Sender<ProcessEvent>,
+        ) -> Result<ProcessHandle, String> {
+            Err("simulated launch failure".to_string())
+        }
+    }
+
+    pub fn config(vm_id: &str) -> VmConfig {
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            kernel_source: "file:///dev/null".to_string(),
+            kernel_sha256: "unused-in-fake-launcher".to_string(),
+            rootfs_source: "file:///dev/null".to_string(),
+            rootfs_sha256: "unused-in-fake-launcher".to_string(),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use std::time::Duration;
+
+    fn wait_until(
+        status: impl Fn() -> Option<VmStatus>,
+        predicate: impl Fn(&VmStatus) -> bool,
+    ) -> VmStatus {
+        for _ in 0..100 {
+            if let Some(s) = status()
+                && predicate(&s)
+            {
+                return s;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        status().expect("VM should still be registered")
+    }
+
+    #[test]
+    fn starting_a_vm_reaches_running() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        manager.start_vm(config("vm-1")).unwrap();
+
+        assert_eq!(manager.status("vm-1"), Some(VmStatus::Running));
+    }
+
+    #[test]
+    fn starting_the_same_vm_id_twice_is_rejected() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        manager.start_vm(config("vm-2")).unwrap();
+
+        let result = manager.start_vm(config("vm-2"));
+        assert!(matches!(result, Err(VmError::AlreadyExists(_))));
+    }
+
+    #[test]
+    fn a_launch_failure_does_not_leave_a_registry_entry_behind() {
+        let manager = VmManager::new(Arc::new(FailingLauncher));
+        let result = manager.start_vm(config("vm-3"));
+
+        assert!(matches!(result, Err(VmError::Launch(_))));
+        assert_eq!(manager.status("vm-3"), None);
+    }
+
+    #[test]
+    fn stopping_a_running_vm_transitions_to_stopped() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        manager.start_vm(config("vm-4")).unwrap();
+
+        manager.stop_vm("vm-4", false).unwrap();
+
+        let status = wait_until(|| manager.status("vm-4"), |s| *s == VmStatus::Stopped);
+        assert_eq!(status, VmStatus::Stopped);
+    }
+
+    #[test]
+    fn a_process_that_exits_on_its_own_is_reported_as_crashed() {
+        // `false` exits immediately with a non-zero status, standing in
+        // for firecracker crashing on its own rather than being asked
+        // to stop.
+        let launcher = FakeLauncher {
+            binary: "false".to_string(),
+            args: vec![],
+        };
+        let manager = VmManager::new(Arc::new(launcher));
+        manager.start_vm(config("vm-5")).unwrap();
+
+        let status = wait_until(
+            || manager.status("vm-5"),
+            |s| matches!(s, VmStatus::Crashed(_)),
+        );
+        assert!(matches!(status, VmStatus::Crashed(_)));
+    }
+
+    #[test]
+    fn stopping_an_unknown_vm_is_an_error() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        let result = manager.stop_vm("does-not-exist", false);
+        assert!(matches!(result, Err(VmError::NotFound(_))));
+    }
+
+    #[test]
+    fn list_reports_every_registered_vm() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        manager.start_vm(config("vm-6")).unwrap();
+        manager.start_vm(config("vm-7")).unwrap();
+
+        let mut ids: Vec<String> = manager.list().into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["vm-6".to_string(), "vm-7".to_string()]);
+    }
+}

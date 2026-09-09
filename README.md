@@ -54,7 +54,7 @@ towards staying merged for now.
 |---|---|---|---|---|
 | Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | In progress | Org/project/app/deploy data model + Postgres persistence layer are implemented; scheduler, clustering, API are still placeholders. See its [README](control-plane/README.md). |
 | Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
-| Node agent | [`node-agent/`](node-agent/) | Rust | Placeholder | Runs on each worker node; receives placement decisions from the control plane and manages app processes locally. Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
+| Node agent | [`node-agent/`](node-agent/) | Rust | In progress | Firecracker microVM lifecycle (boot/stop/monitor, image cache, tap networking) is implemented; receiving placement decisions from the control plane isn't wired up yet (exposes its own HTTP API for that instead of distributed Erlang - see [its docs](node-agent/docs/design.md)). Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
 | Web UI | [`web/`](web/) | Undecided | Placeholder | Dashboard for orgs/projects/apps/deploys. Stack not yet chosen — see [`web/README.md`](web/README.md). |
 
