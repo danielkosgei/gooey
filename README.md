@@ -1,24 +1,27 @@
 # gooey
 
-[![Package Version](https://img.shields.io/hexpm/v/gooey)](https://hex.pm/packages/gooey)
-[![Hex Docs](https://img.shields.io/badge/hex-docs-ffaff3)](https://gooey.hexdocs.pm/)
+The Gooey control plane: a Gleam/OTP application responsible for
+clustering, deploy scheduling, build ingestion, and the control-plane API.
 
-```sh
-gleam add gooey@1
-```
-```gleam
-import gooey
+## Layout
 
-pub fn main() -> Nil {
-  // TODO: An example of the project in use
-}
-```
+- `src/gooey.gleam` — entry point; boots the top-level supervisor and blocks.
+- `src/control_plane/supervisor.gleam` — top-level `one_for_one` supervisor.
+- `src/control_plane/clustering.gleam` — distributed Erlang connectivity /
+  cluster membership (placeholder).
+- `src/control_plane/scheduling.gleam` — deploy scheduler and placement
+  engine (placeholder).
+- `src/control_plane/build.gleam` — Gleam project ingestion and build
+  orchestration (placeholder).
+- `src/control_plane/api.gleam` — control-plane API surface (placeholder).
 
-Further documentation can be found at <https://gooey.hexdocs.pm/>.
+These subsystem modules are currently no-op actors; they exist to give the
+supervision tree a stable shape before real behaviour lands.
 
 ## Development
 
 ```sh
+gleam build # Compile the project
 gleam run   # Run the project
 gleam test  # Run the tests
 ```
