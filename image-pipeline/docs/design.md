@@ -211,6 +211,17 @@ a hunt through the Dockerfiles.
   init startup vs Firecracker's own overhead) rather than guessing at
   individual contributors one at a time.
 
+  **Deliberately stopped here for now**: given the minimums across both
+  runs (304-307ms) already sit right at target - it's specifically the
+  higher individual runs pulling the median over - and closing the
+  rest needs real profiling rather than another single-contributor
+  guess, this was a conscious decision to accept ~310ms as the current
+  documented number rather than keep iterating in this session. Not
+  abandoned mid-investigation - a real stopping point. Revisit with
+  actual boot-stage profiling (or more samples, to see whether the
+  median itself is stable at this scale) before spending more time
+  guessing at individual fixes.
+
 ## 5. What was and wasn't verified, and how
 
 This environment started with neither Docker nor `/dev/kvm` (same gap
