@@ -70,6 +70,19 @@ jobs:
           id
           echo "/dev/net/tun:"
           ls -l /dev/net/tun || echo "(missing)"
+          # NoNewPrivs=0 and a correctly-set file capability on `ip` still
+          # aren't enough: the kernel also drops file capabilities on exec
+          # if the *bounding set* (CapBnd) of the exec'ing process doesn't
+          # already include them, and separately ignores file capabilities
+          # entirely for binaries on a filesystem mounted `nosuid`. Neither
+          # is visible from an interactive shell outside this job's process
+          # tree, so check both from in here.
+          echo "Capability sets (this job's process):"
+          grep -E 'Cap(Inh|Prm|Eff|Bnd|Amb)' /proc/self/status
+          echo "Decoded CapBnd:"
+          capsh --decode="$(grep CapBnd /proc/self/status | awk '{print $2}')" || echo "(capsh not available)"
+          echo "Mount options for the filesystem holding ip:"
+          findmnt -T "$(which ip)" || mount | grep "$(df --output=target "$(which ip)" | tail -1)"
 
       - name: Fetch firecracker
         run: |
