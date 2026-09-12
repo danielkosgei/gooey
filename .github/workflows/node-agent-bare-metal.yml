@@ -173,6 +173,25 @@ jobs:
           grep Seccomp /proc/self/status
           echo "Full /proc/self/status, for anything else not yet checked:"
           cat /proc/self/status
+          # Every structural theory the standard capability-on-exec model
+          # accounts for has now checked out clean across 6 diagnostic
+          # rounds (PRs #10-#16). The kernel's own rules say this should
+          # work. The remaining live possibility is that `ip` itself is
+          # voluntarily dropping the capability before the ioctl - some
+          # iproute2 builds do their own capset()/prctl() privilege
+          # handling around netlink operations, and a bug or
+          # version-specific behavior there wouldn't be a kernel/LSM
+          # restriction at all. strace on the exact failing invocation
+          # gives ground truth instead of another theory.
+          echo "strace of the exact failing command:"
+          if command -v strace >/dev/null; then
+            strace -f -e trace=capset,prctl,ioctl,openat,socket -o /tmp/tuntap-strace.log ip tuntap add dev tapstrace mode tap; rc=$?
+            echo "ip exited with status $rc"
+            cat /tmp/tuntap-strace.log
+            ip tuntap del dev tapstrace mode tap 2>/dev/null || true
+          else
+            echo "(strace not installed)"
+          fi
 
       - name: Fetch firecracker
         run: |
