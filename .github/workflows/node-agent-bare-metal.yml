@@ -161,6 +161,18 @@ jobs:
           # 0x03 v3).
           echo "Raw security.capability xattr on ip:"
           getfattr -n security.capability -e hex "$(which ip)" 2>&1 || echo "(getfattr not available)"
+          # PR #15's raw xattr decoded as a completely textbook-correct
+          # VFS_CAP_REVISION_2 | EFFECTIVE capability for CAP_NET_ADMIN -
+          # the rootid/version mismatch theory is out too. Every
+          # mainstream explanation the standard capability-on-exec model
+          # cares about has now checked out clean, which points at
+          # something outside that model entirely: a seccomp-bpf filter
+          # blocking the ioctl syscall regardless of capabilities. Never
+          # checked this field before now.
+          echo "Seccomp mode (0=disabled, 1=strict, 2=filter):"
+          grep Seccomp /proc/self/status
+          echo "Full /proc/self/status, for anything else not yet checked:"
+          cat /proc/self/status
 
       - name: Fetch firecracker
         run: |
