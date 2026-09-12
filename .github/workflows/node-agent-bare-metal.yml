@@ -185,7 +185,15 @@ jobs:
           # gives ground truth instead of another theory.
           echo "strace of the exact failing command:"
           if command -v strace >/dev/null; then
-            strace -f -e trace=capset,prctl,ioctl,openat,socket -o /tmp/tuntap-strace.log ip tuntap add dev tapstrace mode tap; rc=$?
+            # `cmd; rc=$?` does NOT protect against set -e - a failing
+            # cmd aborts the whole script right there, before rc=$? or
+            # anything after it ever runs (this hid the previous
+            # attempt's strace log entirely, since ip's own exit status
+            # is 1). set +e/set -e around the call is the actual fix.
+            set +e
+            strace -f -e trace=capset,prctl,ioctl,openat,socket -o /tmp/tuntap-strace.log ip tuntap add dev tapstrace mode tap
+            rc=$?
+            set -e
             echo "ip exited with status $rc"
             cat /tmp/tuntap-strace.log
             ip tuntap del dev tapstrace mode tap 2>/dev/null || true
@@ -198,7 +206,10 @@ jobs:
               # actually terminate.
               echo "I2RlZmluZSBfR05VX1NPVVJDRQojaW5jbHVkZSA8c3RkaW8uaD4KI2luY2x1ZGUgPHN0ZGFyZy5oPgojaW5jbHVkZSA8ZGxmY24uaD4KI2luY2x1ZGUgPGVycm5vLmg+CiNpbmNsdWRlIDxzdHJpbmcuaD4KI2luY2x1ZGUgPHN5cy9pb2N0bC5oPgojaW5jbHVkZSA8bGludXgvaWZfdHVuLmg+CgpzdGF0aWMgdm9pZCBkdW1wX2NhcHMoY29uc3QgY2hhciAqbGFiZWwpIHsKICAgIEZJTEUgKmYgPSBmb3BlbigiL3Byb2Mvc2VsZi9zdGF0dXMiLCAiciIpOwogICAgaWYgKCFmKSB7IGZwcmludGYoc3RkZXJyLCAiW2ludGVyY2VwdF0gY2FuJ3Qgb3BlbiAvcHJvYy9zZWxmL3N0YXR1c1xuIik7IHJldHVybjsgfQogICAgY2hhciBsaW5lWzI1Nl07CiAgICBmcHJpbnRmKHN0ZGVyciwgIltpbnRlcmNlcHRdICVzOlxuIiwgbGFiZWwpOwogICAgd2hpbGUgKGZnZXRzKGxpbmUsIHNpemVvZihsaW5lKSwgZikpIHsKICAgICAgICBpZiAoc3RybmNtcChsaW5lLCAiQ2FwIiwgMykgPT0gMCB8fCBzdHJuY21wKGxpbmUsICJOb05ld1ByaXZzIiwgMTApID09IDApCiAgICAgICAgICAgIGZwcmludGYoc3RkZXJyLCAiW2ludGVyY2VwdF0gICAlcyIsIGxpbmUpOwogICAgfQogICAgZmNsb3NlKGYpOwp9Cgp0eXBlZGVmIGludCAoKmlvY3RsX2ZuKShpbnQsIHVuc2lnbmVkIGxvbmcsIC4uLik7CgppbnQgaW9jdGwoaW50IGZkLCB1bnNpZ25lZCBsb25nIHJlcXVlc3QsIC4uLikgewogICAgc3RhdGljIGlvY3RsX2ZuIHJlYWxfaW9jdGwgPSBOVUxMOwogICAgaWYgKCFyZWFsX2lvY3RsKSByZWFsX2lvY3RsID0gKGlvY3RsX2ZuKWRsc3ltKFJUTERfTkVYVCwgImlvY3RsIik7CgogICAgdmFfbGlzdCBhcDsKICAgIHZhX3N0YXJ0KGFwLCByZXF1ZXN0KTsKICAgIHZvaWQgKmFyZyA9IHZhX2FyZyhhcCwgdm9pZCAqKTsKICAgIHZhX2VuZChhcCk7CgogICAgaWYgKHJlcXVlc3QgPT0gVFVOU0VUSUZGKSB7CiAgICAgICAgZHVtcF9jYXBzKCJ0aGlzIHByb2Nlc3MncyBvd24gY2FwYWJpbGl0aWVzLCBpbW1lZGlhdGVseSBiZWZvcmUgVFVOU0VUSUZGIik7CiAgICB9CgogICAgaW50IHJldCA9IHJlYWxfaW9jdGwoZmQsIHJlcXVlc3QsIGFyZyk7CgogICAgaWYgKHJlcXVlc3QgPT0gVFVOU0VUSUZGKSB7CiAgICAgICAgZnByaW50ZihzdGRlcnIsICJbaW50ZXJjZXB0XSBUVU5TRVRJRkYgcmV0dXJuZWQgJWQsIGVycm5vPSVkICglcylcbiIsIHJldCwgZXJybm8sIHN0cmVycm9yKGVycm5vKSk7CiAgICB9CgogICAgcmV0dXJuIHJldDsKfQo=" | base64 -d > /tmp/intercept.c
               cc -shared -fPIC -o /tmp/intercept.so /tmp/intercept.c -ldl
-              LD_PRELOAD=/tmp/intercept.so ip tuntap add dev tapintercept mode tap; rc=$?
+              set +e
+              LD_PRELOAD=/tmp/intercept.so ip tuntap add dev tapintercept mode tap
+              rc=$?
+              set -e
               echo "ip exited with status $rc"
               ip tuntap del dev tapintercept mode tap 2>/dev/null || true
             else
