@@ -211,16 +211,33 @@ a hunt through the Dockerfiles.
   init startup vs Firecracker's own overhead) rather than guessing at
   individual contributors one at a time.
 
-  **Deliberately stopped here for now**: given the minimums across both
-  runs (304-307ms) already sit right at target - it's specifically the
-  higher individual runs pulling the median over - and closing the
-  rest needs real profiling rather than another single-contributor
-  guess, this was a conscious decision to accept ~310ms as the current
-  documented number rather than keep iterating in this session. Not
-  abandoned mid-investigation - a real stopping point. Revisit with
-  actual boot-stage profiling (or more samples, to see whether the
-  median itself is stable at this scale) before spending more time
-  guessing at individual fixes.
+  **Profiled with `verify/profile-boot.sh`** (tier 1 from the task's
+  own "profile where boot time actually goes" advice - see the
+  script's own header for what it measures and why this is the cheap
+  first step): a single run against the same bare-metal runner, boot
+  time 311ms, broke down as:
+
+  | stage | time | % of total |
+  |---|---|---|
+  | Firecracker/KVM startup (`InstanceStart` -> kernel entry) | 23ms | 7% |
+  | **Kernel's own boot** (kernel entry -> exec `/sbin/init`) | **286ms** | **92%** |
+  | init's own setup (exec init -> booting release) | 1ms | <1% |
+
+  Decisive, not ambiguous: **init is not the bottleneck** (1ms -
+  `mount_pseudo_filesystems`/`attach_console` cost essentially nothing),
+  Firecracker/KVM startup is small (23ms), and the kernel's own boot -
+  decompression, driver probing, mounting the ext4 root - is 92% of the
+  total. The ext4-journal experiment above was always going after a
+  small slice of that 286ms at best; this is why it didn't move the
+  number.
+
+  **Next lead, not yet tried**: tier 2 from the task's own profiling
+  advice - `initcall_debug` on the kernel cmdline (no rebuild, just a
+  boot-arg change) would show which specific driver/subsystem probe
+  inside that 286ms is actually slow, rather than guessing at the
+  kernel config further. Stopped here for this session - a real
+  stopping point with a concrete next step recorded, not an abandoned
+  thread.
 
 ## 5. What was and wasn't verified, and how
 
@@ -293,6 +310,9 @@ never runs from untrusted PR code):**
 - A second run, with the ext4 journal disabled, to test whether that
   was the source of the remaining gap: min=304ms / median=313ms /
   max=341ms - no real change, that hypothesis was wrong (see §4).
+- A real stage breakdown via `verify/profile-boot.sh` (311ms total:
+  23ms Firecracker/KVM startup, 286ms the kernel's own boot, 1ms
+  init) - see §4 for what this rules in/out.
 
 **Still not verified anywhere:**
 - **Whether the release itself (ERTS/BEAM) actually starts and runs
