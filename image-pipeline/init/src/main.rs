@@ -43,7 +43,7 @@ fn main() {
 
     log("booting release");
 
-    let mut child = match Command::new(RELEASE_ENTRYPOINT)
+    let child = match Command::new(RELEASE_ENTRYPOINT)
         .env("PATH", "/bin:/sbin")
         .spawn()
     {
@@ -130,11 +130,7 @@ fn mount_or_fatal(source: &str, target: &str, fstype: &str, flags: libc::c_ulong
 /// regardless of what the kernel managed to set up before exec'ing
 /// `/init`.
 fn attach_console() {
-    let console = match File::options()
-        .read(true)
-        .write(true)
-        .open(CONSOLE_DEVICE)
-    {
+    let console = match File::options().read(true).write(true).open(CONSOLE_DEVICE) {
         Ok(f) => f,
         // Nothing to log this failure *to* yet - fall through with
         // whatever fds pid 1 already inherited.
@@ -226,7 +222,10 @@ mod tests {
         // low byte), which this init has no use for but shouldn't
         // misreport as an exit code or a signal number.
         let status = 0x7f;
-        assert_eq!(describe_exit(status), format!("status=unknown raw={status}"));
+        assert_eq!(
+            describe_exit(status),
+            format!("status=unknown raw={status}")
+        );
     }
 }
 
