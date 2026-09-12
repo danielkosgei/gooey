@@ -29,8 +29,14 @@ ensure_firecracker() {
 # socket is ready. Sets FC_PID. Deliberately doesn't call
 # InstanceStart itself - callers issue that separately so they control
 # exactly when the boot-time clock starts.
+#
+# $3 (boot_args) defaults to node-agent's real boot_args (see
+# node-agent/src/vm_manager.rs's configure_and_start) - callers doing
+# diagnostics-only boots (e.g. profile-initcalls.sh adding
+# `initcall_debug`) can override it; that override is never what ships.
 launch_and_configure() {
   local sock="$1" console_log="$2"
+  local boot_args="${3:-console=ttyS0 reboot=k panic=1}"
   rm -f "$sock"
 
   "$FIRECRACKER_BIN" --api-sock "$sock" >"$console_log" 2>&1 &
@@ -49,7 +55,7 @@ launch_and_configure() {
 
   curl -s --unix-socket "$sock" -X PUT 'http://localhost/boot-source' \
     -H 'Content-Type: application/json' \
-    -d "{\"kernel_image_path\":\"$KERNEL\",\"boot_args\":\"console=ttyS0 reboot=k panic=1\"}" \
+    -d "{\"kernel_image_path\":\"$KERNEL\",\"boot_args\":\"$boot_args\"}" \
     -o /dev/null
   curl -s --unix-socket "$sock" -X PUT 'http://localhost/drives/rootfs' \
     -H 'Content-Type: application/json' \
