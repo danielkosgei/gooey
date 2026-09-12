@@ -40,11 +40,22 @@ trap 'rm -rf "$run_dir"' EXIT
 sock="$run_dir/fc-initcalls.sock"
 console_log="$run_dir/console-initcalls.log"
 
+# loglevel=8 (KERN_DEBUG and above) is not optional here: initcall_debug
+# logs at KERN_DEBUG, which the kernel's default console loglevel
+# filters out before it ever reaches ttyS0, regardless of
+# initcall_debug being set - a real gotcha, not just belt-and-suspenders.
 launch_and_configure "$sock" "$console_log" \
-  "console=ttyS0 reboot=k panic=1 initcall_debug"
+  "console=ttyS0 reboot=k panic=1 initcall_debug loglevel=8"
 start_instance "$sock"
 wait_for_marker "$console_log" 'init: booting release' >/dev/null || { stop_instance; exit 1; }
 stop_instance
+
+# Saved unconditionally, before the parsing below - if that pattern
+# ever needs adjusting (kernel version drift, different initcall_debug
+# wording), this is what to look at, regardless of whether parsing
+# below finds anything.
+mkdir -p "$OUT_DIR"
+cp "$console_log" "$OUT_DIR/last-initcalls-console.log"
 
 # Each completed initcall logs a line like:
 #   [    0.123456] initcall acpi_init+0x0/0x1a0 returned 0 after 320 usecs
@@ -52,12 +63,20 @@ stop_instance
 # (usecs, function) pairs: field 2 is the function, field $(NF-1) is
 # the usecs count (field layout: initcall <fn> returned <code> after
 # <usecs> usecs).
+#
+# `|| true` on the grep: under `set -o pipefail`, grep matching zero
+# lines (a real "no match", not an error - exit 1) makes the whole
+# pipeline "fail", which under `set -e` would silently kill the script
+# right here, before the -z check below ever gets a chance to print a
+# useful message. Same class of trap as rootfs/build-rootfs.sh's own
+# `set -e` comments - a legitimate not-found outcome must not look
+# like a script bug.
 pairs="$(grep 'initcall .* returned .* after .* usecs' "$console_log" \
   | sed -E 's/^\[[^]]*\] //' \
-  | awk '{ print $(NF-1), $2 }')"
+  | awk '{ print $(NF-1), $2 }' || true)"
 
 if [ -z "$pairs" ]; then
-  echo "no 'initcall ... returned ... after ... usecs' lines found in the console log - see $console_log" >&2
+  echo "no 'initcall ... returned ... after ... usecs' lines found in the console log - see $OUT_DIR/last-initcalls-console.log" >&2
   exit 1
 fi
 
@@ -68,7 +87,4 @@ printf '%s\n' "$pairs" | sort -rn | head -n "$TOP_N" \
 total_usecs="$(printf '%s\n' "$pairs" | awk '{ sum += $1 } END { print sum }')"
 echo
 echo "sum of all initcall durations: $(( total_usecs / 1000 )) ms"
-
-mkdir -p "$OUT_DIR"
-cp "$console_log" "$OUT_DIR/last-initcalls-console.log"
 echo "full console log: $OUT_DIR/last-initcalls-console.log"
