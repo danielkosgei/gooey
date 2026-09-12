@@ -50,8 +50,19 @@ grep -E 'CONFIG_(IP_PNP|DEVTMPFS|EXT4_FS|VIRTIO_(BLK|NET|PCI)|SERIAL_8250|MODULE
   microvm-kernel-ci-x86_64-6.1.config
 ```
 
-If a future bump ever needs to *remove* something (e.g. an unused
-virtio device driver to shave boot time further), do it as an explicit,
-commented `scripts/config --disable CONFIG_X` step in `../build.sh`
-with a one-line reason - not by hand-editing this file, so the diff
-against Firecracker's own upstream config stays visible.
+If a future change ever needs to remove or add something, do it as an
+explicit, commented `scripts/config --disable/--enable CONFIG_X` step
+in `../Dockerfile` (where `make olddefconfig` already runs) with a
+one-line reason - not by hand-editing this file, so the diff against
+Firecracker's own upstream config stays visible.
+
+## Change on top of the upstream config
+
+`CONFIG_CRYPTO_MANAGER_DISABLE_TESTS` is enabled via `scripts/config`
+in `../Dockerfile` (Firecracker's own file ships it unset). Found via
+real boot-time profiling, not guessed: `crypto_algapi_init` alone was
+87ms of a 311ms total boot (53% of all initcall time combined) - see
+`../../docs/design.md` #4 for the full profiling trail. This is a
+fixed-purpose appliance image built from a pinned, checksummed source
+tree, so there's no untrusted/swappable crypto implementation here for
+self-tests to be guarding against.

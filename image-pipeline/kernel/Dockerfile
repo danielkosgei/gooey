@@ -27,14 +27,30 @@ RUN curl -fsSL -o linux.tar.xz \
 
 COPY reference-configs/microvm-kernel-ci-x86_64-6.1.config /build/linux-src/.config
 
-# olddefconfig reconciles Firecracker's reference config (generated
-# against whatever exact 6.1.x they last regenerated it from) against
-# this pinned 6.1.187 tree, answering any new/renamed options with their
-# defaults rather than prompting - deterministic given a pinned source
-# version, and the standard way to apply a foreign .config to a kernel
-# tree. See reference-configs/README.md for why nothing here further
-# trims the config: it's already built for exactly this (no debug info,
-# no modules, no ftrace/kgdb).
+# One deliberate change on top of Firecracker's own reference config,
+# applied via scripts/config rather than hand-editing the checked-in
+# file (see reference-configs/README.md - keeps the diff against their
+# upstream config visible instead of silent): disable crypto algorithm
+# self-tests. Found via real boot-time profiling
+# (image-pipeline/verify/profile-initcalls.sh against a bare-metal KVM
+# boot - see docs/design.md #4), not guessed - crypto_algapi_init alone
+# was 87ms of a 311ms total boot (53% of all initcall time combined),
+# and CONFIG_CRYPTO_MANAGER_DISABLE_TESTS was unset, i.e. every
+# registered algorithm self-tests synchronously at boot. This is a
+# fixed-purpose appliance image built from a pinned, checksummed
+# source tree - there's no untrusted/swappable crypto implementation
+# here for self-tests to be guarding against.
+RUN cd linux-src && ./scripts/config --enable CONFIG_CRYPTO_MANAGER_DISABLE_TESTS
+
+# olddefconfig reconciles the config above (Firecracker's reference,
+# generated against whatever exact 6.1.x they last regenerated it
+# from, plus this file's own override) against this pinned 6.1.187
+# tree, answering any new/renamed options with their defaults rather
+# than prompting - deterministic given a pinned source version, and
+# the standard way to apply a foreign .config to a kernel tree. See
+# reference-configs/README.md for why nothing else here further trims
+# the config: it's already built for exactly this (no debug info, no
+# modules, no ftrace/kgdb).
 RUN cd linux-src && make olddefconfig
 
 # vmlinux (uncompressed ELF), not bzImage: Firecracker boots it directly,

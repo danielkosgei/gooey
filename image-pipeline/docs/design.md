@@ -231,13 +231,28 @@ a hunt through the Dockerfiles.
   small slice of that 286ms at best; this is why it didn't move the
   number.
 
-  **Next lead, not yet tried**: tier 2 from the task's own profiling
-  advice - `initcall_debug` on the kernel cmdline (no rebuild, just a
-  boot-arg change) would show which specific driver/subsystem probe
-  inside that 286ms is actually slow, rather than guessing at the
-  kernel config further. Stopped here for this session - a real
-  stopping point with a concrete next step recorded, not an abandoned
-  thread.
+  **Profiled further with `verify/profile-initcalls.sh`** (tier 2 -
+  `initcall_debug loglevel=8` on the kernel cmdline, no rebuild needed,
+  see that script's own header for two real shell bugs finding this
+  data cost along the way: a `set -e`/`pipefail` trap on a legitimate
+  grep-no-match, and a `sort | head` broken-pipe once `head` stopped
+  reading - both fixed there). Two consecutive real runs against the
+  same bare-metal runner agreed closely (87.3ms and 87.8ms): out of
+  165ms total initcall time (576 initcalls), **one function -
+  `crypto_algapi_init` - was 87ms by itself, 53% of all initcall time
+  combined** and roughly 30% of the entire 311ms boot. Everything else
+  was unremarkable (`inet_init` a distant second at ~7.8ms).
+
+  **Fixed**: `CONFIG_CRYPTO_MANAGER_DISABLE_TESTS` was unset in
+  Firecracker's reference config - every registered crypto algorithm
+  self-tests synchronously at boot. Enabled via `scripts/config` in
+  `kernel/Dockerfile` (not a hand-edit of the checked-in reference
+  config - see `kernel/reference-configs/README.md`'s own note on
+  this). This is a fixed-purpose appliance image built from a pinned,
+  checksummed source tree, so there's no untrusted/swappable crypto
+  implementation for self-tests to be guarding against. **Not yet
+  re-verified against a real boot** - the next bare-metal run is what
+  confirms whether this actually closes the gap or just moves it.
 
 ## 5. What was and wasn't verified, and how
 
@@ -313,6 +328,9 @@ never runs from untrusted PR code):**
 - A real stage breakdown via `verify/profile-boot.sh` (311ms total:
   23ms Firecracker/KVM startup, 286ms the kernel's own boot, 1ms
   init) - see §4 for what this rules in/out.
+- A real initcall breakdown via `verify/profile-initcalls.sh`
+  (`crypto_algapi_init` at 87ms, 53% of all initcall time) - see §4
+  for the fix this led to, not yet re-verified.
 
 **Still not verified anywhere:**
 - **Whether the release itself (ERTS/BEAM) actually starts and runs
