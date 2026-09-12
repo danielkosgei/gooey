@@ -213,6 +213,13 @@ pub fn default_socket_path(runtime_dir: &Path, vm_id: &str) -> PathBuf {
     runtime_dir.join(format!("{vm_id}.sock"))
 }
 
+/// Where a VM's console output (Firecracker's own stdout/stderr, which
+/// is where a `console=ttyS0` guest's serial output lands on the host -
+/// see docs/design.md §1a) gets written.
+pub fn default_console_log_path(runtime_dir: &Path, vm_id: &str) -> PathBuf {
+    runtime_dir.join(format!("{vm_id}.console.log"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

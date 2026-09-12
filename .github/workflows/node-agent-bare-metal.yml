@@ -53,169 +53,19 @@ jobs:
         run: cargo build --release
         working-directory: node-agent
 
-      # Tap creation keeps failing with ioctl(TUNSETIFF): Operation not
-      # permitted even after `sudo setcap cap_net_admin+ep $(which ip)`
-      # correctly landed on the right binary (verified separately) - this
-      # checks the one thing that can silently defeat file capabilities
-      # on exec (no_new_privs) from *inside the actual job's process
-      # tree*, since the runner's own process ancestry can set this
-      # independently of anything visible from an interactive shell.
-      - name: Diagnose tap-device permissions
-        run: |
-          echo "NoNewPrivs (this job's process):"
-          grep NoNewPrivs /proc/self/status
-          echo "ip binary capabilities:"
-          getcap "$(which ip)" || echo "(getcap not available or no caps set)"
-          echo "id:"
-          id
-          echo "/dev/net/tun:"
-          ls -l /dev/net/tun || echo "(missing)"
-          # NoNewPrivs=0 and a correctly-set file capability on `ip` still
-          # aren't enough: the kernel also drops file capabilities on exec
-          # if the *bounding set* (CapBnd) of the exec'ing process doesn't
-          # already include them, and separately ignores file capabilities
-          # entirely for binaries on a filesystem mounted `nosuid`. Neither
-          # is visible from an interactive shell outside this job's process
-          # tree, so check both from in here.
-          echo "Capability sets (this job's process):"
-          grep -E 'Cap(Inh|Prm|Eff|Bnd|Amb)' /proc/self/status
-          echo "Decoded CapBnd:"
-          capsh --decode="$(grep CapBnd /proc/self/status | awk '{print $2}')" || echo "(capsh not available)"
-          echo "Mount options for the filesystem holding ip:"
-          findmnt -T "$(which ip)" || mount | grep "$(df --output=target "$(which ip)" | tail -1)"
-          # CapBnd/CapEff being "full" above doesn't actually prove much:
-          # if this job's process is confined to a systemd-created private
-          # user namespace (PrivateUsers=yes on the runner's service unit),
-          # those bits are only meaningful *inside* that namespace - the
-          # tap device is created in the host's real network namespace,
-          # owned by init_user_ns, and CAP_NET_ADMIN there is judged
-          # against the namespace hierarchy, not the locally-reported
-          # bits. This is a known class of bug for exactly this kind of
-          # tool (rootless Docker/Firecracker-style CAP_NET_ADMIN use).
-          echo "User namespace (this job's process vs PID 1):"
-          readlink /proc/self/ns/user
-          readlink /proc/1/ns/user || echo "(can't read /proc/1/ns/user)"
-          echo "uid_map (identity map covering the full range implies init_user_ns; anything narrower implies a private namespace):"
-          cat /proc/self/uid_map
-          echo "cgroup:"
-          cat /proc/self/cgroup
-          echo "systemd unit sandboxing (if this job runs under a detectable .service unit):"
-          UNIT="$(grep -oE '[^/]+\.service$' /proc/self/cgroup | head -1)"
-          echo "Detected unit: ${UNIT:-<none>}"
-          if [ -n "$UNIT" ]; then
-            systemctl show "$UNIT" -p PrivateUsers,NoNewPrivileges,ProtectSystem,CapabilityBoundingSet,RestrictNamespaces,User 2>&1 || echo "(systemctl show failed)"
-          fi
-          # Both prior theories (restricted bounding set, nosuid) came
-          # back clean, and so does this one (init_user_ns, no service
-          # unit at all - this runner is a plain process in an
-          # interactive terminal session). Rather than keep guessing at
-          # environment causes, reproduce the exact failing command
-          # directly in this shell, outside node-agent entirely: if this
-          # succeeds here but node-agent's own ioctl(TUNSETIFF) call
-          # still fails, the cause is specific to node-agent's child
-          # process spawn, not the environment `ip` runs in generally.
-          echo "Direct repro: ip tuntap add outside node-agent:"
-          if ip tuntap add dev tapdiag4 mode tap; then
-            echo "OK: direct ip tuntap add succeeded"
-            ip link show tapdiag4
-            ip tuntap del dev tapdiag4 mode tap
-          else
-            echo "Direct ip tuntap add ALSO failed with the same error - not node-agent-specific"
-          fi
-          # The repro above proves this is a genuine environment
-          # permission issue, not something specific to how node-agent
-          # spawns its child process - every capability precondition the
-          # kernel's own exec formula cares about checks out (NoNewPrivs,
-          # file caps, bounding set, no nosuid, init_user_ns), so the
-          # remaining likely explanations are an LSM (AppArmor/SELinux)
-          # silently denying the ioctl regardless of capabilities, or
-          # something that would block even root outright.
-          echo "AppArmor status:"
-          aa-status 2>&1 || echo "(aa-status not available/not enabled)"
-          echo "SELinux status:"
-          getenforce 2>&1 || echo "(getenforce not available/not enabled)"
-          echo "Recent kernel log (LSM/audit denials near the failure, if any):"
-          journalctl -k --no-pager -n 100 2>&1 || dmesg 2>&1 | tail -100 || echo "(no kernel log access)"
-          echo "Root-level repro (only if this runner has passwordless sudo cached):"
-          if sudo -n true 2>/dev/null; then
-            if sudo -n ip tuntap add dev tapdiag5root mode tap; then
-              echo "OK: root CAN create a tap device - this is specific to the unprivileged path, not systemic"
-              sudo -n ip tuntap del dev tapdiag5root mode tap
-            else
-              echo "Root ALSO cannot create a tap device - this is systemic, not a capability/user issue at all"
-            fi
-          else
-            echo "(no passwordless sudo cached - skipping root-level repro)"
-          fi
-          # LSMs are ruled out (neither AppArmor nor SELinux present, no
-          # denial in the kernel log). File capabilities have a second,
-          # less obvious failure mode: on-disk format VFS_CAP_REVISION_3
-          # embeds a "rootid" tying the capability to one specific user
-          # namespace's root mapping - getcap/getfattr happily report it
-          # as present either way, but the kernel silently ignores it at
-          # exec time if that rootid doesn't match the current
-          # namespace's root. That would produce exactly this symptom:
-          # capability looks correctly set, doesn't take effect. Check
-          # the raw xattr bytes to confirm or rule this out - the top
-          # byte of the first 4-byte word is the version (0x01/0x02 v2,
-          # 0x03 v3).
-          echo "Raw security.capability xattr on ip:"
-          getfattr -n security.capability -e hex "$(which ip)" 2>&1 || echo "(getfattr not available)"
-          # PR #15's raw xattr decoded as a completely textbook-correct
-          # VFS_CAP_REVISION_2 | EFFECTIVE capability for CAP_NET_ADMIN -
-          # the rootid/version mismatch theory is out too. Every
-          # mainstream explanation the standard capability-on-exec model
-          # cares about has now checked out clean, which points at
-          # something outside that model entirely: a seccomp-bpf filter
-          # blocking the ioctl syscall regardless of capabilities. Never
-          # checked this field before now.
-          echo "Seccomp mode (0=disabled, 1=strict, 2=filter):"
-          grep Seccomp /proc/self/status
-          echo "Full /proc/self/status, for anything else not yet checked:"
-          cat /proc/self/status
-          # Every structural theory the standard capability-on-exec model
-          # accounts for has now checked out clean across 6 diagnostic
-          # rounds (PRs #10-#16). The kernel's own rules say this should
-          # work. The remaining live possibility is that `ip` itself is
-          # voluntarily dropping the capability before the ioctl - some
-          # iproute2 builds do their own capset()/prctl() privilege
-          # handling around netlink operations, and a bug or
-          # version-specific behavior there wouldn't be a kernel/LSM
-          # restriction at all. strace on the exact failing invocation
-          # gives ground truth instead of another theory.
-          echo "strace of the exact failing command:"
-          if command -v strace >/dev/null; then
-            # `cmd; rc=$?` does NOT protect against set -e - a failing
-            # cmd aborts the whole script right there, before rc=$? or
-            # anything after it ever runs (this hid the previous
-            # attempt's strace log entirely, since ip's own exit status
-            # is 1). set +e/set -e around the call is the actual fix.
-            set +e
-            strace -f -e trace=capset,prctl,ioctl,openat,socket -o /tmp/tuntap-strace.log ip tuntap add dev tapstrace mode tap
-            rc=$?
-            set -e
-            echo "ip exited with status $rc"
-            cat /tmp/tuntap-strace.log
-            ip tuntap del dev tapstrace mode tap 2>/dev/null || true
-          else
-            echo "(strace not installed) - falling back to an LD_PRELOAD interceptor"
-            if command -v cc >/dev/null; then
-              # base64-embedded rather than a heredoc: a heredoc's closing
-              # delimiter can't carry the leading indentation this YAML
-              # block scalar requires, so a plain `<<EOF` here would never
-              # actually terminate.
-              echo "I2RlZmluZSBfR05VX1NPVVJDRQojaW5jbHVkZSA8c3RkaW8uaD4KI2luY2x1ZGUgPHN0ZGFyZy5oPgojaW5jbHVkZSA8ZGxmY24uaD4KI2luY2x1ZGUgPGVycm5vLmg+CiNpbmNsdWRlIDxzdHJpbmcuaD4KI2luY2x1ZGUgPHN5cy9pb2N0bC5oPgojaW5jbHVkZSA8bGludXgvaWZfdHVuLmg+CgpzdGF0aWMgdm9pZCBkdW1wX2NhcHMoY29uc3QgY2hhciAqbGFiZWwpIHsKICAgIEZJTEUgKmYgPSBmb3BlbigiL3Byb2Mvc2VsZi9zdGF0dXMiLCAiciIpOwogICAgaWYgKCFmKSB7IGZwcmludGYoc3RkZXJyLCAiW2ludGVyY2VwdF0gY2FuJ3Qgb3BlbiAvcHJvYy9zZWxmL3N0YXR1c1xuIik7IHJldHVybjsgfQogICAgY2hhciBsaW5lWzI1Nl07CiAgICBmcHJpbnRmKHN0ZGVyciwgIltpbnRlcmNlcHRdICVzOlxuIiwgbGFiZWwpOwogICAgd2hpbGUgKGZnZXRzKGxpbmUsIHNpemVvZihsaW5lKSwgZikpIHsKICAgICAgICBpZiAoc3RybmNtcChsaW5lLCAiQ2FwIiwgMykgPT0gMCB8fCBzdHJuY21wKGxpbmUsICJOb05ld1ByaXZzIiwgMTApID09IDApCiAgICAgICAgICAgIGZwcmludGYoc3RkZXJyLCAiW2ludGVyY2VwdF0gICAlcyIsIGxpbmUpOwogICAgfQogICAgZmNsb3NlKGYpOwp9Cgp0eXBlZGVmIGludCAoKmlvY3RsX2ZuKShpbnQsIHVuc2lnbmVkIGxvbmcsIC4uLik7CgppbnQgaW9jdGwoaW50IGZkLCB1bnNpZ25lZCBsb25nIHJlcXVlc3QsIC4uLikgewogICAgc3RhdGljIGlvY3RsX2ZuIHJlYWxfaW9jdGwgPSBOVUxMOwogICAgaWYgKCFyZWFsX2lvY3RsKSByZWFsX2lvY3RsID0gKGlvY3RsX2ZuKWRsc3ltKFJUTERfTkVYVCwgImlvY3RsIik7CgogICAgdmFfbGlzdCBhcDsKICAgIHZhX3N0YXJ0KGFwLCByZXF1ZXN0KTsKICAgIHZvaWQgKmFyZyA9IHZhX2FyZyhhcCwgdm9pZCAqKTsKICAgIHZhX2VuZChhcCk7CgogICAgaWYgKHJlcXVlc3QgPT0gVFVOU0VUSUZGKSB7CiAgICAgICAgZHVtcF9jYXBzKCJ0aGlzIHByb2Nlc3MncyBvd24gY2FwYWJpbGl0aWVzLCBpbW1lZGlhdGVseSBiZWZvcmUgVFVOU0VUSUZGIik7CiAgICB9CgogICAgaW50IHJldCA9IHJlYWxfaW9jdGwoZmQsIHJlcXVlc3QsIGFyZyk7CgogICAgaWYgKHJlcXVlc3QgPT0gVFVOU0VUSUZGKSB7CiAgICAgICAgZnByaW50ZihzdGRlcnIsICJbaW50ZXJjZXB0XSBUVU5TRVRJRkYgcmV0dXJuZWQgJWQsIGVycm5vPSVkICglcylcbiIsIHJldCwgZXJybm8sIHN0cmVycm9yKGVycm5vKSk7CiAgICB9CgogICAgcmV0dXJuIHJldDsKfQo=" | base64 -d > /tmp/intercept.c
-              cc -shared -fPIC -o /tmp/intercept.so /tmp/intercept.c -ldl
-              set +e
-              LD_PRELOAD=/tmp/intercept.so ip tuntap add dev tapintercept mode tap
-              rc=$?
-              set -e
-              echo "ip exited with status $rc"
-              ip tuntap del dev tapintercept mode tap 2>/dev/null || true
-            else
-              echo "(cc not available either - can't get syscall-level ground truth here)"
-            fi
-          fi
+      # 10 rounds of diagnostics (see PRs #10-#20's history) tracked the
+      # real cause of the previous EPERM to `ip` itself: this system's
+      # iproute2 build unconditionally capset()s away its own inherited
+      # CAP_NET_ADMIN before ever reaching the ioctl it needs - not a
+      # kernel/namespace/LSM issue at all. node-agent now does the tap
+      # ioctls directly instead of shelling out to `ip` (see
+      # network.rs), so the capability just needs to land on node-agent
+      # itself. The exact command below (and only this command, on this
+      # exact path) is permitted via a narrow NOPASSWD sudoers rule -
+      # see PR #21.
+      - name: Grant node-agent cap_net_admin
+        run: sudo setcap cap_net_admin+ep "$PWD/target/release/node-agent"
+        working-directory: node-agent
 
       - name: Fetch firecracker
         run: |
