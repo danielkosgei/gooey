@@ -73,18 +73,31 @@ more than it might look like it should.
 ### 1b. A related ambiguity worth knowing about before relying on this
 
 Firecracker's own host-side process exit code reflects *Firecracker's*
-clean shutdown (guest called `reboot(RB_POWER_OFF)`, ACPI S5, Firecracker
-exits 0), not the release's exit code - `node_manager.rs`'s
-`VmStatus::Stopped` vs `Crashed` distinction currently keys off whether
-*the firecracker process itself* exited successfully, not whether the
-*release inside it* did. A release that crashes but where init still
-manages to call `reboot(RB_POWER_OFF)` afterwards (which it always does -
-see `power_off` in init/src/main.rs, deliberately unconditional so the VM
+clean shutdown (guest triggered it, Firecracker exits 0), not the
+release's exit code - `node_manager.rs`'s `VmStatus::Stopped` vs
+`Crashed` distinction currently keys off whether *the firecracker
+process itself* exited successfully, not whether the *release inside
+it* did. A release that crashes but where init still manages to shut
+the guest down cleanly afterwards (which it always does - see
+`power_off` in init/src/main.rs, deliberately unconditional so the VM
 never hangs) will currently look identical, from node-agent's point of
 view, to a clean shutdown: both are "the firecracker process exited
 0." The init's exit-status log line (§1a) is what makes that
 distinguishable at all - but only once something is actually reading the
 console stream (§1a's open gap).
+
+**How `power_off` actually shuts the guest down, found via a real
+bare-metal boot (not guessed)**: `reboot(RB_POWER_OFF)` does *not*
+reliably do this on this kernel config. With no `pm_power_off` handler
+registered (no ACPI - deliberately minimal), a poweroff request falls
+back to `machine_halt()`, a plain `hlt` loop the syscall never returns
+from, entirely inside the kernel - Firecracker doesn't treat a halted
+guest as shut down, so its process never exits either, and the VM just
+sits there indefinitely. `power_off` instead uses
+`reboot(RB_AUTOBOOT)` (restart): with no working reset controller on
+this platform, that falls back to the kernel's last-resort x86 reset
+path, deliberately triple-faulting the CPU - which Firecracker *does*
+watch for (`KVM_EXIT_SHUTDOWN`) as its guest-initiated-shutdown signal.
 
 ## 2. What's in this component
 
