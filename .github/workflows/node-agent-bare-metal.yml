@@ -147,6 +147,20 @@ jobs:
           else
             echo "(no passwordless sudo cached - skipping root-level repro)"
           fi
+          # LSMs are ruled out (neither AppArmor nor SELinux present, no
+          # denial in the kernel log). File capabilities have a second,
+          # less obvious failure mode: on-disk format VFS_CAP_REVISION_3
+          # embeds a "rootid" tying the capability to one specific user
+          # namespace's root mapping - getcap/getfattr happily report it
+          # as present either way, but the kernel silently ignores it at
+          # exec time if that rootid doesn't match the current
+          # namespace's root. That would produce exactly this symptom:
+          # capability looks correctly set, doesn't take effect. Check
+          # the raw xattr bytes to confirm or rule this out - the top
+          # byte of the first 4-byte word is the version (0x01/0x02 v2,
+          # 0x03 v3).
+          echo "Raw security.capability xattr on ip:"
+          getfattr -n security.capability -e hex "$(which ip)" 2>&1 || echo "(getfattr not available)"
 
       - name: Fetch firecracker
         run: |
