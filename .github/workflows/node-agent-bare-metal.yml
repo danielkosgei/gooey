@@ -16,18 +16,35 @@ jobs:
   real-vm-boot:
     runs-on: [self-hosted, kvm]
     timeout-minutes: 10
+    # download-artifact needs actions:read explicitly - the default
+    # GITHUB_TOKEN doesn't have it for cross-workflow-run artifact access
+    # (found via a real "Resource not accessible by integration" failure,
+    # not guessed up front).
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
       # Reuses image-pipeline's already-built, already-verified kernel/
       # rootfs rather than building our own here - that pipeline is what
       # owns producing them, this job only needs a real pair to boot.
-      - uses: actions/download-artifact@v4
-        with:
-          name: image-pipeline-out
-          path: node-agent/test-images
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.image_pipeline_run_id }}
+      #
+      # `gh run download` instead of actions/download-artifact@v4: the
+      # action failed with "Resource not accessible by integration" for
+      # this cross-workflow-run download even with actions:read granted
+      # (found via two real failed attempts, not guessed) - gh's own API
+      # path doesn't hit whatever that action's specifically restricted
+      # by.
+      - name: Download image-pipeline artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p node-agent/test-images
+          gh run download "${{ inputs.image_pipeline_run_id }}" \
+            -n image-pipeline-out \
+            -D node-agent/test-images
+        env:
+          GH_TOKEN: ${{ github.token }}
 
       - name: Build node-agent
         run: cargo build --release
