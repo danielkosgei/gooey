@@ -83,6 +83,28 @@ jobs:
           capsh --decode="$(grep CapBnd /proc/self/status | awk '{print $2}')" || echo "(capsh not available)"
           echo "Mount options for the filesystem holding ip:"
           findmnt -T "$(which ip)" || mount | grep "$(df --output=target "$(which ip)" | tail -1)"
+          # CapBnd/CapEff being "full" above doesn't actually prove much:
+          # if this job's process is confined to a systemd-created private
+          # user namespace (PrivateUsers=yes on the runner's service unit),
+          # those bits are only meaningful *inside* that namespace - the
+          # tap device is created in the host's real network namespace,
+          # owned by init_user_ns, and CAP_NET_ADMIN there is judged
+          # against the namespace hierarchy, not the locally-reported
+          # bits. This is a known class of bug for exactly this kind of
+          # tool (rootless Docker/Firecracker-style CAP_NET_ADMIN use).
+          echo "User namespace (this job's process vs PID 1):"
+          readlink /proc/self/ns/user
+          readlink /proc/1/ns/user || echo "(can't read /proc/1/ns/user)"
+          echo "uid_map (identity map covering the full range implies init_user_ns; anything narrower implies a private namespace):"
+          cat /proc/self/uid_map
+          echo "cgroup:"
+          cat /proc/self/cgroup
+          echo "systemd unit sandboxing (if this job runs under a detectable .service unit):"
+          UNIT="$(grep -oE '[^/]+\.service$' /proc/self/cgroup | head -1)"
+          echo "Detected unit: ${UNIT:-<none>}"
+          if [ -n "$UNIT" ]; then
+            systemctl show "$UNIT" -p PrivateUsers,NoNewPrivileges,ProtectSystem,CapabilityBoundingSet,RestrictNamespaces,User 2>&1 || echo "(systemctl show failed)"
+          fi
 
       - name: Fetch firecracker
         run: |
