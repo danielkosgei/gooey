@@ -15,15 +15,20 @@ trap 'docker rm -f "$container_id" >/dev/null' EXIT
 docker cp "$container_id:/out/init" "$OUT_DIR/init"
 chmod +x "$OUT_DIR/init"
 
-# A dynamically linked init is a silent boot failure, not a build
-# error: the kernel just falls through past it to the next init
-# candidate with no error printed for *why* (found via a real KVM boot
-# test - see .cargo/config.toml's own comment on the exact linker
-# substitution that caused it once already). Catch it here, at build
-# time, where it's loud.
-if file "$OUT_DIR/init" | grep -q "dynamically linked"; then
-  echo "FAIL: $OUT_DIR/init is dynamically linked - it needs to be fully static (see .cargo/config.toml)" >&2
-  file "$OUT_DIR/init" >&2
+# Anything other than a plain statically linked, non-PIE executable is
+# a silent boot failure here, not a build error: a dynamically linked
+# init makes the kernel fall through past it to the next init
+# candidate with no error printed for *why*, and a static *PIE* build
+# segfaulted at address 0 within a few instructions of process start
+# (both found via real KVM boot tests, not guessed - see
+# .cargo/config.toml's own comment on both). Require the positive
+# case ("statically linked", not just "not dynamically linked") so
+# either regression is caught here, at build time, where it's loud -
+# not silently at boot.
+file_output="$(file "$OUT_DIR/init")"
+if ! grep -q "statically linked" <<<"$file_output" || grep -qi "pie" <<<"$file_output"; then
+  echo "FAIL: $OUT_DIR/init must be a plain statically linked, non-PIE executable (see .cargo/config.toml)" >&2
+  echo "$file_output" >&2
   exit 1
 fi
 

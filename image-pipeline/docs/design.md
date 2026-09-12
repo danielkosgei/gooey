@@ -196,45 +196,47 @@ than only through CI:
   published checksum file at pin time, not invented.
 
 **Verified for real, locally, once KVM and Docker became available:**
-- **A real microVM boot, against the exact artifacts CI built** (not a
-  fresh local build - Docker's network in this environment turned out
-  to be badly degraded, see below): downloaded CI's `vmlinux` and
-  `rootfs.ext4` from the successful workflow run, verified their
-  checksums, and booted them for real under KVM inside WSL2.
-- **This caught a real bug**: the kernel tried `/sbin/init`, `/etc/init`,
-  `/bin/init`, and fell through to `/bin/sh` (BusyBox) every time -
-  silently, with no error printed for *why* each attempt failed (that's
-  just how the kernel's init-fallback sequence works). Extracting
-  `/sbin/init` from the rootfs image directly (via `debugfs`, avoiding
-  the need for a loopback mount or root) and running `readelf`/`file`
-  on it showed the real cause: it was a **dynamically linked** PIE
-  needing `/lib/ld-musl-x86_64.so.1` - which doesn't exist anywhere in
-  this rootfs (see `rootfs/build-rootfs.sh` - there's no `/lib` at
-  all) - instead of the fully static binary this whole design assumes.
-  `x86_64-unknown-linux-musl` defaults to `+crt-static`, but that
-  default silently didn't survive combining it with an external
-  `musl-gcc` as the configured linker (`init/Dockerfile`). Fixed by
-  forcing both `-C target-feature=+crt-static` *and* an explicit
-  `-C link-arg=-static` in `init/.cargo/config.toml`, and
-  `init/build.sh` now fails the build outright if `file` ever reports
-  the binary as dynamically linked again - this exact failure mode is
-  now a loud build-time error, not a silent boot-time fallback.
-- Local Docker builds turned out to be unreliable enough in this
-  specific environment (a single `apt-get install` inside the `init`
-  build took over 20 minutes at one point - real degraded network
-  throughput in this Docker Desktop/WSL2 setup, not a bug) that
-  re-verifying the *fixed* binary by rebuilding locally wasn't
-  practical in-session. The fix is exactly the kind of thing
-  `init/build.sh`'s new `file`-based check exists to catch
-  automatically on every future build, local or CI.
-
+- **Real microVM boots, against the exact artifacts CI built** (not
+  fresh local builds - Docker's network in this environment turned out
+  to be badly degraded, see below, so rebuilding locally wasn't
+  practical): downloaded CI's `vmlinux`/`rootfs.ext4` from successful
+  workflow runs, verified their checksums, and booted them for real
+  under KVM inside WSL2. This found two real bugs in turn, both fixed
+  in `init/.cargo/config.toml` and both now guarded by a build-time
+  check in `init/build.sh` (so either regression is a loud build
+  failure, not a silent boot-time one):
+  1. The kernel tried `/sbin/init`, `/etc/init`, `/bin/init`, and fell
+     through to `/bin/sh` (BusyBox) every time, silently - that's just
+     how the kernel's init-fallback sequence works, it doesn't print
+     *why* each attempt failed. Extracting `/sbin/init` from the
+     rootfs directly (via `debugfs`, no loopback mount or root needed)
+     and running `readelf`/`file` on it showed it was a **dynamically
+     linked** PIE needing `/lib/ld-musl-x86_64.so.1`, which doesn't
+     exist anywhere in this rootfs (see `rootfs/build-rootfs.sh` -
+     there's no `/lib` at all). `x86_64-unknown-linux-musl` defaults to
+     `+crt-static`, but that default silently didn't survive combining
+     it with an external `musl-gcc` as the configured linker. Fixed by
+     forcing `-C target-feature=+crt-static` and `-C link-arg=-static`
+     explicitly.
+  2. With that fixed, a second real boot got past every init fallback
+     and actually ran `/sbin/init` - progress - but it **segfaulted at
+     address 0** within a handful of instructions of process start,
+     taking the kernel down with it (`panic: Attempted to kill init!`).
+     The binary was a static *PIE* (self-relocating `ET_DYN`, Rust's
+     default relocation model for this target even under `-static`) -
+     almost certainly Debian's `musl-gcc`/`ld` not correctly applying
+     static-PIE self-relocations before libc/Rust's own startup code
+     ran. Fixed by adding `-C relocation-model=static`, producing a
+     plain non-PIE `ET_EXEC` instead - no self-relocation needed at
+     load time, and pid 1 in a single-purpose microVM gains nothing
+     from ASLR worth this risk anyway.
 **Still not verified anywhere:**
-- **A boot-time number against the fixed binary.** The <300ms
-  measurement in this doc's history so far was never actually collected
-  against a *working* init (the boot attempted during local KVM testing
-  is exactly the one that found the dynamic-linking bug above, and
-  never reached a real "release exited" boot to time). CI's own
-  `verify/boot-time-test.sh` also hasn't run against real KVM yet -
+- **A successful boot with both fixes applied.** Bug 2 above was found
+  in the same session this is being written in; the
+  `relocation-model=static` fix hasn't been re-verified against a real
+  boot yet (CI needs to rebuild `init` first). Until that's confirmed,
+  treat `/sbin/init` as still unproven, not fixed-and-verified.
+- CI's own `verify/boot-time-test.sh` hasn't run against real KVM yet -
   GitHub's standard `ubuntu-latest` runners don't expose `/dev/kvm`
   (confirmed directly, not assumed: the check step logs a clean skip
   rather than a false pass). **The <300ms target is asserted in code,

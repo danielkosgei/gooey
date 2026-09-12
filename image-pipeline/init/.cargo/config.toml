@@ -5,10 +5,23 @@
 # /lib/ld-musl-x86_64.so.1 instead, which the kernel can't find in this
 # rootfs (no /lib at all - see ../rootfs/build-rootfs.sh), so `execve`
 # on /sbin/init fails and the kernel silently falls through to the next
-# init candidate (found via a real KVM boot test, not guessed). Forcing
-# both flags explicitly - the target-feature *and* a literal `-static`
-# linker arg - makes this independent of whichever exact linker ends up
-# configured.
+# init candidate (found via a real KVM boot test, not guessed).
+#
+# Forcing +crt-static and a literal -static link-arg fixed *that* (a
+# second real KVM boot then got past every init fallback and actually
+# ran /sbin/init - progress), but produced a static *PIE* (self-
+# relocating ET_DYN, Rust's default relocation-model for this target)
+# that segfaulted at address 0 within a few instructions of process
+# start - almost certainly Debian's musl-gcc/ld not correctly applying
+# static-PIE self-relocations before libc/Rust's own startup code runs.
+# relocation-model=static sidesteps the whole class of bug by producing
+# a plain non-PIE ET_EXEC instead: no self-relocation needed at load
+# time, and pid 1 in a single-purpose microVM gets nothing from ASLR
+# position-independence worth this risk anyway.
 [target.x86_64-unknown-linux-musl]
 linker = "musl-gcc"
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=-static",
+  "-C", "relocation-model=static",
+]
