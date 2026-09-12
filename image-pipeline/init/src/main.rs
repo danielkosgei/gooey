@@ -12,11 +12,11 @@
 //! Why exec the shipment's own `entrypoint.sh` instead of reimplementing
 //! its logic (locating `erts-<vsn>/bin/erlexec`, building `-boot` args,
 //! ...) here in Rust? That logic belongs to Gleam and can change across
-//! OTP/Gleam versions (the erts directory name alone is version-specific)
-//! - reimplementing it here would silently drift out of sync with
+//! OTP/Gleam versions (the erts directory name alone is version-specific),
+//! so reimplementing it here would silently drift out of sync with
 //! whatever `gleam export erlang-shipment` actually produces. Running the
 //! shipment's own script unmodified costs one statically-linked shell
-//! (BusyBox `ash` - see rootfs/build-rootfs.sh) in exchange for staying
+//! (BusyBox `ash`, see rootfs/build-rootfs.sh) in exchange for staying
 //! decoupled from release-format details that aren't this component's to
 //! own.
 
@@ -187,6 +187,33 @@ fn describe_exit(status: libc::c_int) -> String {
     }
 }
 
+fn log(msg: &str) {
+    eprintln!("init: {msg}");
+}
+
+fn fatal(msg: &str) -> ! {
+    eprintln!("init: fatal: {msg}");
+    power_off();
+}
+
+/// Cleanly shuts the guest down so Firecracker's own process exits
+/// (`sync()` + `reboot(RB_POWER_OFF)`) rather than leaving pid 1 hung
+/// with no supervising process left - see the "Init crash handling"
+/// gotcha in this component's docs.
+fn power_off() -> ! {
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_POWER_OFF);
+    }
+    // reboot(2) doesn't return on success. Getting here means it failed
+    // (e.g. missing CAP_SYS_BOOT, which shouldn't happen for pid 1) -
+    // halt instead of returning into undefined-flow territory.
+    eprintln!("init: fatal: reboot(RB_POWER_OFF) failed, halting");
+    loop {
+        unsafe { libc::pause() };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,32 +253,5 @@ mod tests {
             describe_exit(status),
             format!("status=unknown raw={status}")
         );
-    }
-}
-
-fn log(msg: &str) {
-    eprintln!("init: {msg}");
-}
-
-fn fatal(msg: &str) -> ! {
-    eprintln!("init: fatal: {msg}");
-    power_off();
-}
-
-/// Cleanly shuts the guest down so Firecracker's own process exits
-/// (`sync()` + `reboot(RB_POWER_OFF)`) rather than leaving pid 1 hung
-/// with no supervising process left - see the "Init crash handling"
-/// gotcha in this component's docs.
-fn power_off() -> ! {
-    unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_POWER_OFF);
-    }
-    // reboot(2) doesn't return on success. Getting here means it failed
-    // (e.g. missing CAP_SYS_BOOT, which shouldn't happen for pid 1) -
-    // halt instead of returning into undefined-flow territory.
-    eprintln!("init: fatal: reboot(RB_POWER_OFF) failed, halting");
-    loop {
-        unsafe { libc::pause() };
     }
 }
