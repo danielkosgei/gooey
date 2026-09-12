@@ -13,8 +13,14 @@ Gooey.
   registered data-plane nodes (implemented; see below).
 - `src/control_plane/scheduling.gleam` — deploy scheduler and placement
   engine (placeholder).
-- `src/control_plane/build.gleam` — Gleam project ingestion and build
-  orchestration (placeholder).
+- `src/control_plane/build.gleam` — placeholder actor giving the
+  supervision tree a home for build orchestration once a caller for it
+  exists (see below).
+- `src/control_plane/build/` — Gleam project ingestion, safe tar
+  extraction, and `gleam.toml` parsing/validation (implemented; see
+  below). Not yet wired into `build.gleam`'s actor - nothing calls it
+  yet (no transport delivers a pushed project, no orchestration task
+  consumes its output).
 - `src/control_plane/api.gleam` — control-plane API surface (placeholder).
 - `src/control_plane/persistence/` — Postgres-backed data-access layer
   (implemented; see below).
@@ -41,6 +47,10 @@ supervision tree a stable shape before real behaviour lands.
   overlay-IP assignment, `wg syncconf`-based reconciliation, and the real
   two-container verification that was run (handshake, ping, tcpdump,
   node churn).
+- [`docs/build-ingestion.md`](docs/build-ingestion.md) — Gleam project
+  ingestion: the input-contract decision (plain tar, not gzip), the
+  zip-slip/symlink/resource-limit guards and why each is safe to test the
+  way it's tested, and the `gleam.toml`-vs-`manifest.toml` scope boundary.
 
 ## Persistence layer
 
@@ -101,6 +111,26 @@ design and its deliberately deferred concerns.
 `test/control_plane/clustering/node_connector_test.gleam`'s own doc
 comment explains why those tests inject a fake connect function instead
 of using real BEAM peer nodes, and what that does and doesn't prove.
+
+## Build ingestion
+
+Safely extracting a pushed Gleam project and parsing/validating its
+`gleam.toml`. See [`docs/build-ingestion.md`](docs/build-ingestion.md)
+for the design and the decisions the task brief asked to be made and
+flagged rather than guessed.
+
+- `src/control_plane/build/ingest.gleam` — safe tar extraction: lists an
+  archive's entries and validates every one (no path traversal, no
+  symlinks, size/count limits) before any file is written.
+- `src/control_plane/build/tar_ffi.gleam` +
+  `control_plane_build_tar_ffi.erl` — thin typed wrapper around Erlang's
+  `erl_tar`.
+- `src/control_plane/build/manifest.gleam` — `gleam.toml` parsing (via
+  `tom`) into a typed `Manifest`, deliberately not `manifest.toml` (the
+  resolved lockfile - a different file, out of scope here).
+- `src/control_plane/build/project.gleam` — structural validation of an
+  already-extracted directory (`src/` exists, entrypoint module matches
+  the project name) into a typed `ProjectDescriptor`.
 
 ## Development
 

@@ -25,6 +25,9 @@ cigogne = "5.0.6"
 envoy = "1.2.0"
 gleam_time = "1.10.0"
 youid = "1.6.0"
+tom = "2.1.0"
+simplifile = "2.7.0"
+filepath = "1.1.2"
 
 [dev_dependencies]
 gleeunit = "1.11.0"

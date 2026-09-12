@@ -1,0 +1,3 @@
+# Valid TOML syntax, but missing the required `name` field.
+version = "1.0.0"
+target = "erlang"
