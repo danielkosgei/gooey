@@ -80,8 +80,18 @@ if [ -z "$pairs" ]; then
   exit 1
 fi
 
+# Sorted into a variable first, not piped straight into `head`: once
+# `head` has read its N lines it closes the pipe, and GNU sort notices
+# the write failing and exits non-zero ("write error") - which
+# `pipefail` would then treat as this whole pipeline failing, even
+# though the data we wanted had already been produced. Command
+# substitution reads sort's output to EOF with nothing to cut it off,
+# so this side has no such trap; only the harmless final `head` slice
+# below reads from an already-materialized string, not a live pipe.
+sorted_pairs="$(printf '%s\n' "$pairs" | sort -rn)"
+
 echo "slowest initcalls (top $TOP_N of $(printf '%s\n' "$pairs" | wc -l), by microseconds):"
-printf '%s\n' "$pairs" | sort -rn | head -n "$TOP_N" \
+printf '%s\n' "$sorted_pairs" | head -n "$TOP_N" \
   | awk '{ printf "  %8d usecs  %s\n", $1, $2 }'
 
 total_usecs="$(printf '%s\n' "$pairs" | awk '{ sum += $1 } END { print sum }')"
