@@ -105,6 +105,23 @@ jobs:
           if [ -n "$UNIT" ]; then
             systemctl show "$UNIT" -p PrivateUsers,NoNewPrivileges,ProtectSystem,CapabilityBoundingSet,RestrictNamespaces,User 2>&1 || echo "(systemctl show failed)"
           fi
+          # Both prior theories (restricted bounding set, nosuid) came
+          # back clean, and so does this one (init_user_ns, no service
+          # unit at all - this runner is a plain process in an
+          # interactive terminal session). Rather than keep guessing at
+          # environment causes, reproduce the exact failing command
+          # directly in this shell, outside node-agent entirely: if this
+          # succeeds here but node-agent's own ioctl(TUNSETIFF) call
+          # still fails, the cause is specific to node-agent's child
+          # process spawn, not the environment `ip` runs in generally.
+          echo "Direct repro: ip tuntap add outside node-agent:"
+          if ip tuntap add dev tapdiag4 mode tap; then
+            echo "OK: direct ip tuntap add succeeded"
+            ip link show tapdiag4
+            ip tuntap del dev tapdiag4 mode tap
+          else
+            echo "Direct ip tuntap add ALSO failed with the same error - not node-agent-specific"
+          fi
 
       - name: Fetch firecracker
         run: |
