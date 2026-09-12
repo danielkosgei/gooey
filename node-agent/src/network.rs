@@ -23,7 +23,9 @@
 
 use std::fmt;
 use std::io;
-use std::process::Command;
+use std::mem;
+use std::net::Ipv4Addr;
+use std::os::unix::io::RawFd;
 
 #[derive(Debug)]
 pub enum NetworkError {
@@ -78,14 +80,110 @@ fn slot_from_id(id: &str, max: u8) -> u8 {
     (sum % (max as u32 + 1)) as u8
 }
 
+// Talks to the kernel directly via ioctl rather than shelling out to
+// `ip`, deliberately - see docs/design.md for the full story, but in
+// short: file-capability-based unprivileged operation (setcap
+// cap_net_admin+ep on this binary, no root) is the intended deployment
+// model, and this exact iproute2 build was found (via strace, on real
+// hardware) to unconditionally capset() away its OWN inherited
+// CAP_NET_ADMIN at startup before ever reaching the ioctl it needs -
+// that's a property of `ip`'s own process, invisible to and
+// unrecoverable by whatever invoked it. Doing the ioctls ourselves,
+// in-process, means the capability this binary was granted at exec
+// time is the one actually used.
+
+const IFF_TAP: libc::c_short = 0x0002;
+const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_UP: libc::c_short = 0x1;
+const IFF_RUNNING: libc::c_short = 0x40;
+
+// Not exposed by the `libc` crate - these are Linux TUN/TAP driver
+// specifics from <linux/if_tun.h>, not general POSIX. Values are the
+// kernel's stable ABI encoding of `_IOW('T', 202, int)` and
+// `_IOW('T', 203, int)` respectively (unchanged since the driver's
+// introduction), reproduced here rather than adding a dependency for
+// two constants.
+const TUNSETIFF: libc::c_ulong = 0x400454ca;
+const TUNSETPERSIST: libc::c_ulong = 0x400454cb;
+
+#[repr(C)]
+union IfrIfru {
+    flags: libc::c_short,
+    addr_in: libc::sockaddr_in,
+}
+
+#[repr(C)]
+struct Ifreq {
+    name: [libc::c_char; libc::IFNAMSIZ],
+    ifru: IfrIfru,
+}
+
+impl Ifreq {
+    fn with_name(name: &str) -> Result<Self, NetworkError> {
+        if name.len() >= libc::IFNAMSIZ {
+            return Err(NetworkError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("interface name '{name}' is too long"),
+            )));
+        }
+        let mut ifr: Ifreq = unsafe { mem::zeroed() };
+        for (dst, src) in ifr.name.iter_mut().zip(name.bytes()) {
+            *dst = src as libc::c_char;
+        }
+        Ok(ifr)
+    }
+}
+
+fn ioctl_named(
+    fd: RawFd,
+    request: libc::c_ulong,
+    ifr: &mut Ifreq,
+    action: &'static str,
+) -> Result<(), NetworkError> {
+    let ret = unsafe { libc::ioctl(fd, request as _, ifr as *mut Ifreq) };
+    if ret < 0 {
+        return Err(NetworkError::CommandFailed {
+            command: action.to_string(),
+            stderr: io::Error::last_os_error().to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Creates a tap device, brings it up, and assigns it `host_cidr`. Not
-/// atomic across the three `ip` calls - if this fails partway through,
+/// atomic across the underlying ioctls - if this fails partway through,
 /// call `delete_tap` to clean up rather than retrying `create_tap`
 /// directly (it doesn't check for a partially-created device).
 pub fn create_tap(name: &str, host_cidr: &str) -> Result<(), NetworkError> {
-    run("ip", &["tuntap", "add", "dev", name, "mode", "tap"])?;
-    run("ip", &["link", "set", name, "up"])?;
-    run("ip", &["address", "add", host_cidr, "dev", name])?;
+    let (addr, netmask) = parse_cidr(host_cidr)?;
+
+    // TUNSETIFF + TUNSETPERSIST, then close: matches what `ip tuntap
+    // add` itself does under the hood - the device outlives this fd,
+    // ready for Firecracker to open it separately at VM boot.
+    let tun_fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
+    if tun_fd < 0 {
+        return Err(NetworkError::Io(io::Error::last_os_error()));
+    }
+    let result = (|| {
+        let mut ifr = Ifreq::with_name(name)?;
+        ifr.ifru.flags = IFF_TAP | IFF_NO_PI;
+        ioctl_named(tun_fd, TUNSETIFF, &mut ifr, "TUNSETIFF")?;
+
+        let ret = unsafe { libc::ioctl(tun_fd, TUNSETPERSIST as _, 1) };
+        if ret < 0 {
+            return Err(NetworkError::CommandFailed {
+                command: "TUNSETPERSIST".to_string(),
+                stderr: io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
+    })();
+    unsafe { libc::close(tun_fd) };
+    result?;
+
+    set_flags(name, IFF_UP | IFF_RUNNING)?;
+    set_sockaddr(name, libc::SIOCSIFADDR as libc::c_ulong, addr)?;
+    set_sockaddr(name, libc::SIOCSIFNETMASK as libc::c_ulong, netmask)?;
     Ok(())
 }
 
@@ -98,25 +196,103 @@ pub fn delete_tap(name: &str) -> Result<(), NetworkError> {
         return Ok(());
     }
     // Best-effort: a device already down shouldn't block deletion.
-    let _ = run("ip", &["link", "set", name, "down"]);
-    run("ip", &["tuntap", "del", "dev", name, "mode", "tap"])
+    let _ = set_flags(name, 0);
+
+    let tun_fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR) };
+    if tun_fd < 0 {
+        return Err(NetworkError::Io(io::Error::last_os_error()));
+    }
+    let result = (|| {
+        let mut ifr = Ifreq::with_name(name)?;
+        ifr.ifru.flags = IFF_TAP | IFF_NO_PI;
+        ioctl_named(tun_fd, TUNSETIFF, &mut ifr, "TUNSETIFF")?;
+
+        // Un-persisting a device with no other open fd removes it
+        // immediately on close, below.
+        let ret = unsafe { libc::ioctl(tun_fd, TUNSETPERSIST as _, 0) };
+        if ret < 0 {
+            return Err(NetworkError::CommandFailed {
+                command: "TUNSETPERSIST".to_string(),
+                stderr: io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
+    })();
+    unsafe { libc::close(tun_fd) };
+    result
 }
 
 fn exists(name: &str) -> Result<bool, NetworkError> {
-    let output = Command::new("ip").args(["link", "show", name]).output()?;
-    Ok(output.status.success())
+    let cname = std::ffi::CString::new(name)
+        .map_err(|e| NetworkError::Io(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
+    let index = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    Ok(index != 0)
 }
 
-fn run(cmd: &str, args: &[&str]) -> Result<(), NetworkError> {
-    let output = Command::new(cmd).args(args).output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(NetworkError::CommandFailed {
-            command: format!("{cmd} {}", args.join(" ")),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+fn set_flags(name: &str, flags: libc::c_short) -> Result<(), NetworkError> {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(NetworkError::Io(io::Error::last_os_error()));
     }
+    let result = (|| {
+        let mut ifr = Ifreq::with_name(name)?;
+        ifr.ifru.flags = flags;
+        ioctl_named(
+            sock,
+            libc::SIOCSIFFLAGS as libc::c_ulong,
+            &mut ifr,
+            "SIOCSIFFLAGS",
+        )
+    })();
+    unsafe { libc::close(sock) };
+    result
+}
+
+fn set_sockaddr(name: &str, request: libc::c_ulong, addr: Ipv4Addr) -> Result<(), NetworkError> {
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        return Err(NetworkError::Io(io::Error::last_os_error()));
+    }
+    let result = (|| {
+        let mut ifr = Ifreq::with_name(name)?;
+        let mut sockaddr_in: libc::sockaddr_in = unsafe { mem::zeroed() };
+        sockaddr_in.sin_family = libc::AF_INET as libc::sa_family_t;
+        sockaddr_in.sin_addr.s_addr = u32::from_ne_bytes(addr.octets());
+        ifr.ifru.addr_in = sockaddr_in;
+        let action = if request == libc::SIOCSIFADDR as libc::c_ulong {
+            "SIOCSIFADDR"
+        } else {
+            "SIOCSIFNETMASK"
+        };
+        ioctl_named(sock, request, &mut ifr, action)
+    })();
+    unsafe { libc::close(sock) };
+    result
+}
+
+/// Parses a `/30`-style CIDR into its address and netmask, both needed
+/// as separate `SIOCSIFADDR`/`SIOCSIFNETMASK` ioctls (there's no single
+/// "set CIDR" ioctl at this level - that's what `ip address add` builds
+/// on top of internally).
+fn parse_cidr(cidr: &str) -> Result<(Ipv4Addr, Ipv4Addr), NetworkError> {
+    let invalid = || {
+        NetworkError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("'{cidr}' is not a valid IPv4 CIDR"),
+        ))
+    };
+    let (addr_str, prefix_str) = cidr.split_once('/').ok_or_else(invalid)?;
+    let addr: Ipv4Addr = addr_str.parse().map_err(|_| invalid())?;
+    let prefix_len: u32 = prefix_str.parse().map_err(|_| invalid())?;
+    if prefix_len > 32 {
+        return Err(invalid());
+    }
+    let netmask_bits = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    Ok((addr, Ipv4Addr::from(netmask_bits)))
 }
 
 #[cfg(test)]
@@ -159,5 +335,39 @@ mod tests {
     fn delete_tap_on_a_nonexistent_device_is_not_an_error() {
         let result = delete_tap("gooey-definitely-does-not-exist-tap0");
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn parse_cidr_splits_address_and_netmask() {
+        let (addr, netmask) = parse_cidr("172.16.5.1/30").unwrap();
+        assert_eq!(addr, Ipv4Addr::new(172, 16, 5, 1));
+        assert_eq!(netmask, Ipv4Addr::new(255, 255, 255, 252));
+    }
+
+    #[test]
+    fn parse_cidr_slash_zero_is_all_zero_netmask() {
+        let (_, netmask) = parse_cidr("0.0.0.0/0").unwrap();
+        assert_eq!(netmask, Ipv4Addr::new(0, 0, 0, 0));
+    }
+
+    #[test]
+    fn parse_cidr_slash_32_is_all_ones_netmask() {
+        let (_, netmask) = parse_cidr("10.0.0.1/32").unwrap();
+        assert_eq!(netmask, Ipv4Addr::new(255, 255, 255, 255));
+    }
+
+    #[test]
+    fn parse_cidr_rejects_missing_prefix() {
+        assert!(parse_cidr("172.16.5.1").is_err());
+    }
+
+    #[test]
+    fn parse_cidr_rejects_out_of_range_prefix() {
+        assert!(parse_cidr("172.16.5.1/33").is_err());
+    }
+
+    #[test]
+    fn parse_cidr_rejects_garbage_address() {
+        assert!(parse_cidr("not-an-ip/30").is_err());
     }
 }
