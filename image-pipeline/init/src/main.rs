@@ -19,6 +19,18 @@
 //! (BusyBox `ash`, see rootfs/build-rootfs.sh) in exchange for staying
 //! decoupled from release-format details that aren't this component's to
 //! own.
+//!
+//! That script is run as `sh entrypoint.sh`, not exec'd directly, for a
+//! real reason found via a real bare-metal boot (not guessed): a fresh
+//! `gleam export erlang-shipment`'s `entrypoint.sh` starts with two
+//! SPDX license-header comment lines *before* its `#!/bin/sh` line.
+//! The kernel's binfmt_script loader requires `#!` to be the literal
+//! first two bytes of the file - anything else and it falls through
+//! every binfmt handler and execve() fails with ENOEXEC ("Exec format
+//! error"), which is exactly what a direct `Command::new(entrypoint)`
+//! hit. A shell invoked explicitly doesn't care where the shebang line
+//! sits (or whether there is one) - it just interprets the file as a
+//! script from the top, comment lines included.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -43,7 +55,8 @@ fn main() {
 
     log("booting release");
 
-    let child = match Command::new(RELEASE_ENTRYPOINT)
+    let child = match Command::new("/bin/sh")
+        .arg(RELEASE_ENTRYPOINT)
         .env("PATH", "/bin:/sbin")
         .spawn()
     {
@@ -196,19 +209,31 @@ fn fatal(msg: &str) -> ! {
     power_off();
 }
 
-/// Cleanly shuts the guest down so Firecracker's own process exits
-/// (`sync()` + `reboot(RB_POWER_OFF)`) rather than leaving pid 1 hung
-/// with no supervising process left - see the "Init crash handling"
-/// gotcha in this component's docs.
+/// Shuts the guest down so Firecracker's own process exits, rather than
+/// leaving pid 1 hung with no supervising process left - see the "Init
+/// crash handling" gotcha in this component's docs.
+///
+/// Uses `reboot(RB_AUTOBOOT)` (restart), not `RB_POWER_OFF`, found via a
+/// real bare-metal boot (not guessed): this kernel has no registered
+/// `pm_power_off` handler (no ACPI - this is a minimal Firecracker
+/// guest config), so a poweroff request silently falls back to
+/// `machine_halt()` - a plain `hlt` loop the reboot(2) syscall never
+/// returns from, entirely inside the kernel. Firecracker doesn't treat
+/// a halted-but-still-running guest as shut down at all, so its own
+/// process never exits either - the VM just sits there. A restart
+/// request, with no working reset controller on this platform, falls
+/// back to the kernel's own last-resort x86 reset path: deliberately
+/// triple-faulting the CPU. That IS what Firecracker watches for
+/// (`KVM_EXIT_SHUTDOWN`) to know the guest is done and exit cleanly.
 fn power_off() -> ! {
     unsafe {
         libc::sync();
-        libc::reboot(libc::RB_POWER_OFF);
+        libc::reboot(libc::RB_AUTOBOOT);
     }
     // reboot(2) doesn't return on success. Getting here means it failed
     // (e.g. missing CAP_SYS_BOOT, which shouldn't happen for pid 1) -
     // halt instead of returning into undefined-flow territory.
-    eprintln!("init: fatal: reboot(RB_POWER_OFF) failed, halting");
+    eprintln!("init: fatal: reboot(RB_AUTOBOOT) failed, halting");
     loop {
         unsafe { libc::pause() };
     }
