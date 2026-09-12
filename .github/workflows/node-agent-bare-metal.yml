@@ -53,6 +53,24 @@ jobs:
         run: cargo build --release
         working-directory: node-agent
 
+      # Tap creation keeps failing with ioctl(TUNSETIFF): Operation not
+      # permitted even after `sudo setcap cap_net_admin+ep $(which ip)`
+      # correctly landed on the right binary (verified separately) - this
+      # checks the one thing that can silently defeat file capabilities
+      # on exec (no_new_privs) from *inside the actual job's process
+      # tree*, since the runner's own process ancestry can set this
+      # independently of anything visible from an interactive shell.
+      - name: Diagnose tap-device permissions
+        run: |
+          echo "NoNewPrivs (this job's process):"
+          grep NoNewPrivs /proc/self/status
+          echo "ip binary capabilities:"
+          getcap "$(which ip)" || echo "(getcap not available or no caps set)"
+          echo "id:"
+          id
+          echo "/dev/net/tun:"
+          ls -l /dev/net/tun || echo "(missing)"
+
       - name: Fetch firecracker
         run: |
           set -euo pipefail
