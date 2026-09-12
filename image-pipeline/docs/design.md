@@ -192,14 +192,24 @@ a hunt through the Dockerfiles.
   with the kernel/init - the WSL2 number was a genuine but pessimistic
   upper bound, as suspected. On real hardware this is now only ~3%
   over target (310ms vs 300ms), not 4x. Worth a closer look before
-  calling it met: the kernel's own boot log shows `EXT4-fs (vda):
+  calling it met: the kernel's own boot log showed `EXT4-fs (vda):
   recovery complete` on every boot, i.e. a journal replay running even
   though this is a fresh, single-boot appliance image with no crash
-  history to recover from - disabling the ext4 journal entirely
-  (`mkfs.ext4 -O ^has_journal`, since this rootfs is effectively
-  read-mostly and never needs crash-consistency guarantees a
-  general-purpose disk would) is an untried, plausible way to close
-  the remaining gap. Not attempted in this session.
+  history to recover from.
+
+  **Tried, and it didn't help**: disabled the ext4 journal entirely
+  (`mkfs.ext4 -O ^has_journal` in `rootfs/build-rootfs.sh`) and
+  re-measured on the same bare-metal runner: min=304ms / median=313ms
+  / max=341ms - statistically the same as with the journal (307/310/
+  342), not an improvement. The hypothesis was wrong: replaying an
+  already-clean journal on a 16MB image is apparently near-instant, not
+  a real contributor to boot time at this scale. Left disabled anyway
+  (it's still correct for a single-boot appliance image - see the
+  script's own comment - just not the fix for this gap), but the
+  remaining ~3% over target needs a different lead: profiling where
+  the ~300ms actually goes (kernel decompression vs driver probing vs
+  init startup vs Firecracker's own overhead) rather than guessing at
+  individual contributors one at a time.
 
 ## 5. What was and wasn't verified, and how
 
@@ -268,8 +278,10 @@ specifically for this - see `boot-time-bare-metal` in
 never runs from untrusted PR code):**
 - A clean, non-nested boot-time number: min=307ms / median=310ms /
   max=342ms - see §4 for what this confirms about the earlier
-  (nested-virt) number, and the one untried lead for closing the
-  remaining ~3% gap.
+  (nested-virt) number.
+- A second run, with the ext4 journal disabled, to test whether that
+  was the source of the remaining gap: min=304ms / median=313ms /
+  max=341ms - no real change, that hypothesis was wrong (see §4).
 
 **Still not verified anywhere:**
 - **Whether the release itself (ERTS/BEAM) actually starts and runs
