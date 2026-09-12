@@ -1,0 +1,52 @@
+name: node-agent-bare-metal
+
+on:
+  # Manual only - a self-hosted runner attached for the job below must
+  # never be reached by untrusted PR code (see image-pipeline.yml's own
+  # workflow_dispatch comment for the same reasoning, applied there
+  # first). Revisit if this repo ever takes external contributions.
+  workflow_dispatch:
+    inputs:
+      image_pipeline_run_id:
+        description: "image-pipeline workflow run ID to pull a real vmlinux/rootfs.ext4 from"
+        required: true
+        default: "34709741628"
+
+jobs:
+  real-vm-boot:
+    runs-on: [self-hosted, kvm]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      # Reuses image-pipeline's already-built, already-verified kernel/
+      # rootfs rather than building our own here - that pipeline is what
+      # owns producing them, this job only needs a real pair to boot.
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-pipeline-out
+          path: node-agent/test-images
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.image_pipeline_run_id }}
+
+      - name: Build node-agent
+        run: cargo build --release
+        working-directory: node-agent
+
+      - name: Fetch firecracker
+        run: |
+          set -euo pipefail
+          VERSION="1.17.0"
+          SHA256="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
+          curl -fsSL -o fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/v${VERSION}/firecracker-v${VERSION}-x86_64.tgz"
+          echo "${SHA256}  fc.tgz" | sha256sum -c -
+          tar xzf fc.tgz
+          fc_bin="$(find . -type f -name 'firecracker-v*-x86_64' | head -1)"
+          install -m 0755 "$fc_bin" "$PWD/firecracker"
+          echo "FIRECRACKER_BIN=$PWD/firecracker" >> "$GITHUB_ENV"
+
+      - name: Run the real end-to-end boot verification
+        run: ./verify-real-boot.sh
+        working-directory: node-agent
+        env:
+          NODE_AGENT_FIRECRACKER_BINARY: ${{ env.FIRECRACKER_BIN }}
