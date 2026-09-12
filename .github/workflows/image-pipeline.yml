@@ -13,6 +13,14 @@ on:
       - "image-pipeline/**"
       - "control-plane/**"
       - ".github/workflows/image-pipeline.yml"
+  # Manual only - this is what the boot-time-bare-metal job below runs
+  # under. It never runs from push/pull_request, so a self-hosted
+  # runner attached for it is never reached by untrusted PR code -
+  # deliberate, not an oversight, given a self-hosted runner on
+  # personal hardware executes whatever the triggering workflow run
+  # checks out. Revisit if this repo ever takes external contributions
+  # and this stops being safe to leave opt-in.
+  workflow_dispatch: {}
 
 jobs:
   init-crate:
@@ -80,3 +88,23 @@ jobs:
             image-pipeline/out/rootfs.ext4
             image-pipeline/out/*.sha256
           retention-days: 7
+
+  # Real, non-nested KVM boot-time number - manual only (see the
+  # workflow_dispatch comment above for why). Needs a self-hosted
+  # runner labeled both `self-hosted` and `kvm`, with /dev/kvm
+  # accessible to the runner's user and nothing else installed on it -
+  # this job only downloads build-and-verify's already-built artifacts
+  # and boots them, it doesn't build anything itself.
+  boot-time-bare-metal:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build-and-verify
+    runs-on: [self-hosted, kvm]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: image-pipeline-out
+          path: image-pipeline/out
+      - run: ./verify/boot-time-test.sh
+        working-directory: image-pipeline
