@@ -15,7 +15,10 @@ on:
 jobs:
   real-vm-boot:
     runs-on: [self-hosted, kvm]
-    timeout-minutes: 10
+    # A cold `cargo build --release` (no registry/target cache on this
+    # runner) plus the actual VM boot ran past the original 10-minute
+    # budget - found via a real timeout cancelling mid-run, not guessed.
+    timeout-minutes: 30
     # download-artifact needs actions:read explicitly - the default
     # GITHUB_TOKEN doesn't have it for cross-workflow-run artifact access
     # (found via a real "Resource not accessible by integration" failure,
