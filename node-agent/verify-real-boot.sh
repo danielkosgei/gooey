@@ -97,6 +97,15 @@ while true; do
   waited_ms=$(( waited_ms + 500 ))
   if [ "$waited_ms" -gt 30000 ]; then
     echo "FAIL: VM never left running/starting within 30s: $response" >&2
+    echo "--- node-agent's own log ---" >&2
+    cat "$AGENT_LOG" >&2 || true
+    console_log="$RUNTIME_DIR/$VM_ID.console.log"
+    if [ -e "$console_log" ]; then
+      echo "--- console log ($console_log) ---" >&2
+      cat "$console_log" >&2 || true
+    else
+      echo "(no console log at $console_log yet)" >&2
+    fi
     exit 1
   fi
 done
