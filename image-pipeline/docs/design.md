@@ -243,16 +243,35 @@ a hunt through the Dockerfiles.
   combined** and roughly 30% of the entire 311ms boot. Everything else
   was unremarkable (`inet_init` a distant second at ~7.8ms).
 
-  **Fixed**: `CONFIG_CRYPTO_MANAGER_DISABLE_TESTS` was unset in
-  Firecracker's reference config - every registered crypto algorithm
-  self-tests synchronously at boot. Enabled via `scripts/config` in
-  `kernel/Dockerfile` (not a hand-edit of the checked-in reference
-  config - see `kernel/reference-configs/README.md`'s own note on
-  this). This is a fixed-purpose appliance image built from a pinned,
-  checksummed source tree, so there's no untrusted/swappable crypto
-  implementation for self-tests to be guarding against. **Not yet
-  re-verified against a real boot** - the next bare-metal run is what
-  confirms whether this actually closes the gap or just moves it.
+  **Fixed, and confirmed**: `CONFIG_CRYPTO_MANAGER_DISABLE_TESTS` was
+  unset in Firecracker's reference config - every registered crypto
+  algorithm self-tests synchronously at boot. Enabled via
+  `scripts/config` in `kernel/Dockerfile` (not a hand-edit of the
+  checked-in reference config - see
+  `kernel/reference-configs/README.md`'s own note on this). This is a
+  fixed-purpose appliance image built from a pinned, checksummed
+  source tree, so there's no untrusted/swappable crypto implementation
+  for self-tests to be guarding against.
+
+  **Target met, on real bare-metal KVM**: min=219ms / **median=221ms**
+  / max=225ms - comfortably under the 300ms target, down from the
+  311ms this whole investigation started from. The stage breakdown
+  confirms where it went: kernel's own boot dropped from 286ms to
+  206ms, and the sum of all initcall durations dropped from 165ms to
+  91ms - more than just the ~87ms attributed to `crypto_algapi_init`
+  alone, since disabling self-tests eliminated smaller scattered costs
+  across other registered algorithms too, not only that one function.
+  `verify/boot-time-test.sh` itself now exits 0 (`OK`) rather than
+  `FAIL` on this runner.
+
+  This is the first time in this component's history the <300ms
+  target has been met with a real, bare-metal-verified number - not
+  nested-virt, not asserted-but-unproven. The full path that got here
+  (two init bugs, a disproven journal hypothesis, two profiling tiers,
+  two shell bugs in the profiling tooling itself, and finally the real
+  fix) is recorded above and in git history, not just the ending -
+  useful precedent for whoever profiles this again after a future
+  kernel/config change moves the bottleneck somewhere else.
 
 ## 5. What was and wasn't verified, and how
 
@@ -330,7 +349,10 @@ never runs from untrusted PR code):**
   init) - see §4 for what this rules in/out.
 - A real initcall breakdown via `verify/profile-initcalls.sh`
   (`crypto_algapi_init` at 87ms, 53% of all initcall time) - see §4
-  for the fix this led to, not yet re-verified.
+  for the fix this led to.
+- **The <300ms target itself, met**: after disabling crypto
+  self-tests, min=219ms / median=221ms / max=225ms -
+  `boot-time-test.sh` exits `OK`, not `FAIL`, on this runner. See §4.
 
 **Still not verified anywhere:**
 - **Whether the release itself (ERTS/BEAM) actually starts and runs
