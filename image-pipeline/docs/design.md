@@ -177,22 +177,29 @@ a hunt through the Dockerfiles.
   tighter constraint, and that's a separate, likely larger number worth
   measuring end-to-end once "Implement erlang-shipment build
   orchestration" lands a real release build path (§6).
-  **Not met yet, with a real measured number**: once both §5 bugs were
-  fixed and the VM actually booted successfully, 5 real runs against a
-  real CI-built image gave min=1036ms / median=1152ms / max=1303ms -
-  roughly 4x the target, not close. That run was on real KVM but
-  *nested* inside WSL2 (Windows -> Hyper-V/WSL2 VM -> KVM -> Firecracker
-  microVM), which is known to add real overhead over bare-metal KVM -
-  so this number is a real data point, but a pessimistic upper bound,
-  not a clean measurement of what a production host would show. It's
-  also not yet root-caused: could be nested-virt tax, could be the
-  kernel config carrying more than strictly needed, could be something
-  else - not determined in this session. **Before treating <300ms as
-  achievable, re-run `verify/boot-time-test.sh` on bare-metal KVM (no
-  nested virtualization) and, if still over target, profile where boot
-  time actually goes** (the task brief's own advice: kernel
-  decompression, driver init, init startup, and BEAM/ERTS startup are
-  likely not evenly split).
+  **Close, not met**: once both §5 bugs were fixed and the VM actually
+  booted successfully, two real measurements were taken:
+  - Nested inside WSL2 (Windows -> Hyper-V/WSL2 VM -> KVM -> Firecracker
+    microVM): min=1036ms / median=1152ms / max=1303ms - roughly 4x the
+    target.
+  - **Bare-metal KVM** (a self-hosted GitHub Actions runner on real
+    Linux hardware - see `boot-time-bare-metal` in
+    `.github/workflows/image-pipeline.yml`, manual-trigger-only):
+    min=307ms / median=310ms / max=342ms.
+
+  The ~3.7x gap between those two runs confirms nested virtualization
+  was indeed the dominant cost in the first number, not a real problem
+  with the kernel/init - the WSL2 number was a genuine but pessimistic
+  upper bound, as suspected. On real hardware this is now only ~3%
+  over target (310ms vs 300ms), not 4x. Worth a closer look before
+  calling it met: the kernel's own boot log shows `EXT4-fs (vda):
+  recovery complete` on every boot, i.e. a journal replay running even
+  though this is a fresh, single-boot appliance image with no crash
+  history to recover from - disabling the ext4 journal entirely
+  (`mkfs.ext4 -O ^has_journal`, since this rootfs is effectively
+  read-mostly and never needs crash-consistency guarantees a
+  general-purpose disk would) is an untried, plausible way to close
+  the remaining gap. Not attempted in this session.
 
 ## 5. What was and wasn't verified, and how
 
@@ -255,29 +262,30 @@ than only through CI:
   the two bugs above. See §4 for the boot-time numbers this run also
   produced.
 
+**Verified for real, on bare-metal KVM (a self-hosted runner, added
+specifically for this - see `boot-time-bare-metal` in
+`.github/workflows/image-pipeline.yml`, manual-trigger-only so it
+never runs from untrusted PR code):**
+- A clean, non-nested boot-time number: min=307ms / median=310ms /
+  max=342ms - see §4 for what this confirms about the earlier
+  (nested-virt) number, and the one untried lead for closing the
+  remaining ~3% gap.
+
 **Still not verified anywhere:**
-- **A clean (non-nested-virt) boot-time number.** See §4 - the only
-  real numbers collected so far were measured inside WSL2's nested
-  virtualization, which is known to add overhead over bare-metal KVM.
-- CI's own `verify/boot-time-test.sh` hasn't run against real KVM yet -
-  GitHub's standard `ubuntu-latest` runners don't expose `/dev/kvm`
-  (confirmed directly, not assumed: the check step logs a clean skip
-  rather than a false pass).
 - **Whether the release itself (ERTS/BEAM) actually starts and runs
   correctly once `entrypoint.sh` execs it.** The boot-time
   measurement stops at init's own "booting release" log line, right
-  *before* that exec - the runs that produced §4's numbers didn't wait
-  to observe what happened after. Worth a real check (does the guest
-  reach a point where the control-plane release is actually up, not
-  just that init got as far as starting it) before relying on this.
+  *before* that exec - none of the runs so far waited to observe what
+  happened after. Worth a real check (does the guest reach a point
+  where the control-plane release is actually up, not just that init
+  got as far as starting it) before relying on this.
 - **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host) -
   blocked on §1a's node-agent-side gap regardless of KVM access.
 
-**Before relying on this in production**: get a boot-time number on
-bare-metal KVM (not nested), confirm the release itself actually comes
-up after `entrypoint.sh` execs (not just that init started it), and
-land the §1a node-agent fix before assuming console output is
-observable anywhere.
+**Before relying on this in production**: confirm the release itself
+actually comes up after `entrypoint.sh` execs it (not just that init
+started it), and land the §1a node-agent fix before assuming console
+output is observable anywhere.
 
 ## 6. Dependencies and follow-ups
 
