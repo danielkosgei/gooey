@@ -15,5 +15,17 @@ trap 'docker rm -f "$container_id" >/dev/null' EXIT
 docker cp "$container_id:/out/init" "$OUT_DIR/init"
 chmod +x "$OUT_DIR/init"
 
+# A dynamically linked init is a silent boot failure, not a build
+# error: the kernel just falls through past it to the next init
+# candidate with no error printed for *why* (found via a real KVM boot
+# test - see .cargo/config.toml's own comment on the exact linker
+# substitution that caused it once already). Catch it here, at build
+# time, where it's loud.
+if file "$OUT_DIR/init" | grep -q "dynamically linked"; then
+  echo "FAIL: $OUT_DIR/init is dynamically linked - it needs to be fully static (see .cargo/config.toml)" >&2
+  file "$OUT_DIR/init" >&2
+  exit 1
+fi
+
 sha256sum "$OUT_DIR/init" | tee "$OUT_DIR/init.sha256"
 echo "init built: $OUT_DIR/init ($(du -h "$OUT_DIR/init" | cut -f1))"

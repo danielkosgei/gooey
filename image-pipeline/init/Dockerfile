@@ -24,13 +24,15 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y \
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock* ./
+COPY .cargo ./.cargo
 COPY src ./src
 
-# musl-gcc as the linker: gives a genuinely static binary (no libc.so
-# dependency at all), unlike glibc's static linking which still pulls in
-# NSS shared objects for some functionality this binary doesn't need
-# anyway (name resolution, etc).
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+# The linker and static-linking flags live in .cargo/config.toml (see
+# its own comment for why both `+crt-static` *and* an explicit
+# `-static` link-arg are forced rather than relying on the musl
+# target's default alone) - kept there instead of Dockerfile ENV vars
+# so the same static-by-construction guarantee applies to a plain
+# `cargo build` run outside Docker too, not just this image.
 RUN cargo build --release --target x86_64-unknown-linux-musl
 
 RUN mkdir -p /out && cp target/x86_64-unknown-linux-musl/release/init /out/init

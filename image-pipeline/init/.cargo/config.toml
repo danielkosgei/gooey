@@ -1,0 +1,14 @@
+# x86_64-unknown-linux-musl defaults to `+crt-static`, which should be
+# enough on its own - but combined with an external `musl-gcc` as the
+# linker (see ../Dockerfile), that default silently didn't take: a real
+# build produced a *dynamically* linked PIE against
+# /lib/ld-musl-x86_64.so.1 instead, which the kernel can't find in this
+# rootfs (no /lib at all - see ../rootfs/build-rootfs.sh), so `execve`
+# on /sbin/init fails and the kernel silently falls through to the next
+# init candidate (found via a real KVM boot test, not guessed). Forcing
+# both flags explicitly - the target-feature *and* a literal `-static`
+# linker arg - makes this independent of whichever exact linker ends up
+# configured.
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]

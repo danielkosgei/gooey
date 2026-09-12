@@ -178,44 +178,75 @@ a hunt through the Dockerfiles.
   end-to-end once "Implement erlang-shipment build orchestration" lands
   a real release build path (§6).
 
-## 5. What was and wasn't verified in this development session
+## 5. What was and wasn't verified, and how
 
-**Verified for real:**
-- The kernel config fetched from Firecracker's repo matches its recorded
-  git blob sha exactly (`git hash-object` against the downloaded file -
-  see kernel/reference-configs/README.md).
-- Every pinned checksum in §3 (kernel source, Firecracker release
-  binary) was fetched from each project's own published checksum file at
-  the time of pinning, not invented.
-- `image-pipeline/init`'s `Cargo.lock` was generated for real
-  (`cargo generate-lockfile`), pinning `libc` to `0.2.189` - matching
-  node-agent's own pin, for consistency across the two Rust components
-  that will eventually run on the same host.
+This environment started with neither Docker nor `/dev/kvm` (same gap
+`node-agent/docs/design.md` §5 recorded). Both later became available
+mid-development, which changed what could be checked directly rather
+than only through CI:
 
-**Not verified here, and why:**
-- **Any of the three Docker builds actually succeeding** (kernel
-  compiling, BusyBox compiling against musl, init cross-compiling) - no
-  Docker daemon running in this environment. `init/src/main.rs`'s use of
-  `libc` crate APIs (`mount`, `waitpid`, `reboot`, the `WIFEXITED`-family
-  status-decoding functions) is standard and well-precedented for a
-  minimal-init use case, but wasn't compiled against the actual musl
-  target here - `.github/workflows/image-pipeline.yml` is what actually
-  compiles it, on every push.
-- **A real microVM boot, at all** - no `/dev/kvm` here, same limitation
-  node-agent's own docs recorded for the same reason (see
-  `node-agent/docs/design.md` §5). The 300ms/50MB targets are asserted by
-  `verify/*.sh` scripts that are real and runnable, but only actually ran
-  against a real kernel/rootfs/firecracker triple in CI, not in this
-  session directly.
+**Verified for real, in CI (`.github/workflows/image-pipeline.yml`):**
+- All three Docker builds (kernel, busybox, init) actually succeed, and
+  `gleam export erlang-shipment` against `control-plane/` produces a
+  real shipment to package.
+- Image size: 16 MiB actual, against the 50MB target.
+- Kernel config provenance: `git hash-object` against the fetched file
+  matches its recorded blob sha (kernel/reference-configs/README.md).
+- Every pinned checksum in §3 was fetched from each project's own
+  published checksum file at pin time, not invented.
+
+**Verified for real, locally, once KVM and Docker became available:**
+- **A real microVM boot, against the exact artifacts CI built** (not a
+  fresh local build - Docker's network in this environment turned out
+  to be badly degraded, see below): downloaded CI's `vmlinux` and
+  `rootfs.ext4` from the successful workflow run, verified their
+  checksums, and booted them for real under KVM inside WSL2.
+- **This caught a real bug**: the kernel tried `/sbin/init`, `/etc/init`,
+  `/bin/init`, and fell through to `/bin/sh` (BusyBox) every time -
+  silently, with no error printed for *why* each attempt failed (that's
+  just how the kernel's init-fallback sequence works). Extracting
+  `/sbin/init` from the rootfs image directly (via `debugfs`, avoiding
+  the need for a loopback mount or root) and running `readelf`/`file`
+  on it showed the real cause: it was a **dynamically linked** PIE
+  needing `/lib/ld-musl-x86_64.so.1` - which doesn't exist anywhere in
+  this rootfs (see `rootfs/build-rootfs.sh` - there's no `/lib` at
+  all) - instead of the fully static binary this whole design assumes.
+  `x86_64-unknown-linux-musl` defaults to `+crt-static`, but that
+  default silently didn't survive combining it with an external
+  `musl-gcc` as the configured linker (`init/Dockerfile`). Fixed by
+  forcing both `-C target-feature=+crt-static` *and* an explicit
+  `-C link-arg=-static` in `init/.cargo/config.toml`, and
+  `init/build.sh` now fails the build outright if `file` ever reports
+  the binary as dynamically linked again - this exact failure mode is
+  now a loud build-time error, not a silent boot-time fallback.
+- Local Docker builds turned out to be unreliable enough in this
+  specific environment (a single `apt-get install` inside the `init`
+  build took over 20 minutes at one point - real degraded network
+  throughput in this Docker Desktop/WSL2 setup, not a bug) that
+  re-verifying the *fixed* binary by rebuilding locally wasn't
+  practical in-session. The fix is exactly the kind of thing
+  `init/build.sh`'s new `file`-based check exists to catch
+  automatically on every future build, local or CI.
+
+**Still not verified anywhere:**
+- **A boot-time number against the fixed binary.** The <300ms
+  measurement in this doc's history so far was never actually collected
+  against a *working* init (the boot attempted during local KVM testing
+  is exactly the one that found the dynamic-linking bug above, and
+  never reached a real "release exited" boot to time). CI's own
+  `verify/boot-time-test.sh` also hasn't run against real KVM yet -
+  GitHub's standard `ubuntu-latest` runners don't expose `/dev/kvm`
+  (confirmed directly, not assumed: the check step logs a clean skip
+  rather than a false pass). **The <300ms target is asserted in code,
+  not yet proven with a real number** - run `verify/boot-time-test.sh`
+  on real KVM hardware (or a KVM-enabled runner) against a freshly
+  built (post-fix) image before treating that target as met.
 - **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host) -
   blocked on §1a's node-agent-side gap regardless of KVM access.
 
-**Before relying on this in production**: confirm the CI workflow's
-actual boot-time numbers (not just that the check passed - the margin
-matters, since ERTS/BEAM startup on top of this 300ms budget is real
-additional time the deployed application will need before it's actually
-serving anything), and land the §1a node-agent fix before assuming
-console output is observable anywhere.
+**Before relying on this in production**: get a real boot-time number
+against the fixed binary (see above), and land the §1a node-agent fix
+before assuming console output is observable anywhere.
 
 ## 6. Dependencies and follow-ups
 
