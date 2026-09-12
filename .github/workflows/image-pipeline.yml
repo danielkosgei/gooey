@@ -108,3 +108,10 @@ jobs:
           path: image-pipeline/out
       - run: ./verify/boot-time-test.sh
         working-directory: image-pipeline
+
+      # Runs even if the check above failed (over target) - that's
+      # exactly when the breakdown is worth having. Doesn't change the
+      # job's own pass/fail, which still reflects the check above.
+      - if: always()
+        run: ./verify/profile-boot.sh
+        working-directory: image-pipeline
