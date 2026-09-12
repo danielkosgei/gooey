@@ -13,10 +13,14 @@
 # is about to start, matching how the task's boot-time target is framed
 # (VM boot, not full BEAM/ERTS/application readiness, which is a
 # separate, likely tighter constraint worth its own measurement - see
-# docs/design.md).
+# docs/design.md). If the median is over target, profile-boot.sh breaks
+# this same window down into stages instead of just re-measuring it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib-boot.sh
+source "$SCRIPT_DIR/lib-boot.sh"
+
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/../out}"
 KERNEL="${KERNEL:-$OUT_DIR/vmlinux}"
 ROOTFS="${ROOTFS:-$OUT_DIR/rootfs.ext4}"
@@ -33,20 +37,7 @@ fi
 [ -f "$KERNEL" ] || { echo "no kernel at $KERNEL - run kernel/build.sh first" >&2; exit 1; }
 [ -f "$ROOTFS" ] || { echo "no rootfs at $ROOTFS - run rootfs/build-rootfs.sh first" >&2; exit 1; }
 
-FIRECRACKER_VERSION="1.17.0"
-FIRECRACKER_SHA256="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
-FIRECRACKER_BIN="$OUT_DIR/firecracker-${FIRECRACKER_VERSION}"
-
-if [ ! -x "$FIRECRACKER_BIN" ]; then
-  tmp_tgz="$(mktemp)"
-  curl -fsSL -o "$tmp_tgz" \
-    "https://github.com/firecracker-microvm/firecracker/releases/download/v${FIRECRACKER_VERSION}/firecracker-v${FIRECRACKER_VERSION}-x86_64.tgz"
-  echo "${FIRECRACKER_SHA256}  $tmp_tgz" | sha256sum -c -
-  extract_dir="$(mktemp -d)"
-  tar xzf "$tmp_tgz" -C "$extract_dir"
-  find "$extract_dir" -name 'firecracker-v*-x86_64' -exec install -m 0755 {} "$FIRECRACKER_BIN" \;
-  rm -rf "$tmp_tgz" "$extract_dir"
-fi
+ensure_firecracker "$OUT_DIR"
 
 run_dir="$(mktemp -d)"
 trap 'rm -rf "$run_dir"' EXIT
@@ -55,61 +46,17 @@ boot_once() {
   local n="$1"
   local sock="$run_dir/fc-$n.sock"
   local console_log="$run_dir/console-$n.log"
-  rm -f "$sock"
 
-  "$FIRECRACKER_BIN" --api-sock "$sock" >"$console_log" 2>&1 &
-  local fc_pid=$!
-
-  # Same readiness race node-agent's own client waits out (see
-  # node-agent/src/firecracker.rs's wait_until_ready) - backoff instead
-  # of a fixed sleep.
-  local waited_ms=0
-  while [ ! -S "$sock" ]; do
-    sleep 0.005
-    waited_ms=$(( waited_ms + 5 ))
-    if [ "$waited_ms" -gt 2000 ]; then
-      echo "firecracker's API socket never appeared" >&2
-      kill "$fc_pid" 2>/dev/null || true
-      return 1
-    fi
-  done
-
-  curl -s --unix-socket "$sock" -X PUT 'http://localhost/boot-source' \
-    -H 'Content-Type: application/json' \
-    -d "{\"kernel_image_path\":\"$KERNEL\",\"boot_args\":\"console=ttyS0 reboot=k panic=1\"}" \
-    -o /dev/null
-  curl -s --unix-socket "$sock" -X PUT 'http://localhost/drives/rootfs' \
-    -H 'Content-Type: application/json' \
-    -d "{\"drive_id\":\"rootfs\",\"path_on_host\":\"$ROOTFS\",\"is_root_device\":true,\"is_read_only\":false}" \
-    -o /dev/null
-  curl -s --unix-socket "$sock" -X PUT 'http://localhost/machine-config' \
-    -H 'Content-Type: application/json' \
-    -d '{"vcpu_count":1,"mem_size_mib":128}' \
-    -o /dev/null
+  launch_and_configure "$sock" "$console_log" || return 1
 
   local t0
   t0="$(date +%s%N)"
-  curl -s --unix-socket "$sock" -X PUT 'http://localhost/actions' \
-    -H 'Content-Type: application/json' \
-    -d '{"action_type":"InstanceStart"}' \
-    -o /dev/null
+  start_instance "$sock"
 
-  local waited_ms=0
-  while ! grep -q 'init: booting release' "$console_log" 2>/dev/null; do
-    sleep 0.002
-    waited_ms=$(( waited_ms + 2 ))
-    if [ "$waited_ms" -gt 5000 ]; then
-      echo "release never reached init's first log line within 5s - see $console_log" >&2
-      kill "$fc_pid" 2>/dev/null || true
-      return 1
-    fi
-  done
   local t1
-  t1="$(date +%s%N)"
+  t1="$(wait_for_marker "$console_log" 'init: booting release')" || { stop_instance; return 1; }
 
-  kill "$fc_pid" 2>/dev/null || true
-  wait "$fc_pid" 2>/dev/null || true
-
+  stop_instance
   echo $(( (t1 - t0) / 1000000 ))
 }
 
@@ -132,6 +79,7 @@ echo "boot time over $RUNS runs: min=${min}ms median=${median}ms max=${max}ms (t
 
 if [ "$median" -ge "$TARGET_MS" ]; then
   echo "FAIL: median boot time ${median}ms exceeds the ${TARGET_MS}ms target" >&2
+  echo "      run profile-boot.sh to see where the time actually goes" >&2
   exit 1
 fi
 

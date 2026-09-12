@@ -4,14 +4,15 @@
 #   make init kernel busybox
 #   RELEASE_DIR=../control-plane/build/erlang-shipment make rootfs
 #   make verify-size
-#   make verify-boot   # needs /dev/kvm - see verify/boot-time-test.sh
+#   make verify-boot    # needs /dev/kvm - see verify/boot-time-test.sh
+#   make profile-boot   # if verify-boot is over target - see verify/profile-boot.sh
 #
 # Or just `make all` with RELEASE_DIR set.
 
 SHELL := /usr/bin/env bash
 OUT_DIR := $(CURDIR)/out
 
-.PHONY: all init kernel busybox rootfs rootfs-debug verify-size verify-boot clean
+.PHONY: all init kernel busybox rootfs rootfs-debug verify-size verify-boot profile-boot clean
 
 all: init kernel busybox rootfs verify-size
 
@@ -35,6 +36,9 @@ verify-size:
 
 verify-boot:
 	OUT_DIR=$(OUT_DIR) ./verify/boot-time-test.sh
+
+profile-boot:
+	OUT_DIR=$(OUT_DIR) ./verify/profile-boot.sh
 
 clean:
 	rm -rf $(OUT_DIR)
