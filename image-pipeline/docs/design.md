@@ -174,9 +174,25 @@ a hunt through the Dockerfiles.
   over 5 runs (plus a discarded warm-up), asserting the *median*. This
   measures kernel-boot-through-init, not full BEAM/ERTS/application
   readiness - the task brief itself flags ERTS startup as possibly the
-  tighter constraint, and that's a separate number worth measuring
-  end-to-end once "Implement erlang-shipment build orchestration" lands
-  a real release build path (§6).
+  tighter constraint, and that's a separate, likely larger number worth
+  measuring end-to-end once "Implement erlang-shipment build
+  orchestration" lands a real release build path (§6).
+  **Not met yet, with a real measured number**: once both §5 bugs were
+  fixed and the VM actually booted successfully, 5 real runs against a
+  real CI-built image gave min=1036ms / median=1152ms / max=1303ms -
+  roughly 4x the target, not close. That run was on real KVM but
+  *nested* inside WSL2 (Windows -> Hyper-V/WSL2 VM -> KVM -> Firecracker
+  microVM), which is known to add real overhead over bare-metal KVM -
+  so this number is a real data point, but a pessimistic upper bound,
+  not a clean measurement of what a production host would show. It's
+  also not yet root-caused: could be nested-virt tax, could be the
+  kernel config carrying more than strictly needed, could be something
+  else - not determined in this session. **Before treating <300ms as
+  achievable, re-run `verify/boot-time-test.sh` on bare-metal KVM (no
+  nested virtualization) and, if still over target, profile where boot
+  time actually goes** (the task brief's own advice: kernel
+  decompression, driver init, init startup, and BEAM/ERTS startup are
+  likely not evenly split).
 
 ## 5. What was and wasn't verified, and how
 
@@ -230,25 +246,38 @@ than only through CI:
      plain non-PIE `ET_EXEC` instead - no self-relocation needed at
      load time, and pid 1 in a single-purpose microVM gains nothing
      from ASLR worth this risk anyway.
+- **With both fixed, a third real boot succeeded**: the kernel ran
+  `/sbin/init` as pid 1, it stayed up (no fallback, no segfault, no
+  panic) long enough to reach its own first console log line 5 times
+  in a row. This is the first time in this component's history that a
+  real kernel/rootfs/init triple actually booted successfully -
+  everything before this was either untested (no KVM) or found one of
+  the two bugs above. See §4 for the boot-time numbers this run also
+  produced.
+
 **Still not verified anywhere:**
-- **A successful boot with both fixes applied.** Bug 2 above was found
-  in the same session this is being written in; the
-  `relocation-model=static` fix hasn't been re-verified against a real
-  boot yet (CI needs to rebuild `init` first). Until that's confirmed,
-  treat `/sbin/init` as still unproven, not fixed-and-verified.
+- **A clean (non-nested-virt) boot-time number.** See §4 - the only
+  real numbers collected so far were measured inside WSL2's nested
+  virtualization, which is known to add overhead over bare-metal KVM.
 - CI's own `verify/boot-time-test.sh` hasn't run against real KVM yet -
   GitHub's standard `ubuntu-latest` runners don't expose `/dev/kvm`
   (confirmed directly, not assumed: the check step logs a clean skip
-  rather than a false pass). **The <300ms target is asserted in code,
-  not yet proven with a real number** - run `verify/boot-time-test.sh`
-  on real KVM hardware (or a KVM-enabled runner) against a freshly
-  built (post-fix) image before treating that target as met.
+  rather than a false pass).
+- **Whether the release itself (ERTS/BEAM) actually starts and runs
+  correctly once `entrypoint.sh` execs it.** The boot-time
+  measurement stops at init's own "booting release" log line, right
+  *before* that exec - the runs that produced §4's numbers didn't wait
+  to observe what happened after. Worth a real check (does the guest
+  reach a point where the control-plane release is actually up, not
+  just that init got as far as starting it) before relying on this.
 - **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host) -
   blocked on §1a's node-agent-side gap regardless of KVM access.
 
-**Before relying on this in production**: get a real boot-time number
-against the fixed binary (see above), and land the §1a node-agent fix
-before assuming console output is observable anywhere.
+**Before relying on this in production**: get a boot-time number on
+bare-metal KVM (not nested), confirm the release itself actually comes
+up after `entrypoint.sh` execs (not just that init started it), and
+land the §1a node-agent fix before assuming console output is
+observable anywhere.
 
 ## 6. Dependencies and follow-ups
 
