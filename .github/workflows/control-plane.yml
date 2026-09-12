@@ -53,5 +53,8 @@ jobs:
       - run: gleam build
       - run: gleam run -m cigogne all
       - run: gleam run -m squirrel check
+      # The clustering tests start real distributed Erlang (net_kernel:start),
+      # which requires epmd - the runner doesn't have it running by default.
+      - run: epmd -daemon
       - run: gleam test
       - run: gleam format --check src test
