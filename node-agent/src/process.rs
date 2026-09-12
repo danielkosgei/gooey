@@ -62,17 +62,26 @@ impl ProcessHandle {
 /// natural exit, crash, or a signal sent via the returned handle) on
 /// `on_exit`. The id is just a label threaded through to the event so
 /// the receiver knows which VM it's about.
+///
+/// `stdout`/`stderr` are caller-supplied rather than hardcoded to
+/// `Stdio::null()`: for a firecracker child, stdout is where a
+/// `console=ttyS0` guest's serial output actually lands on the host
+/// side (see node-agent/src/vm_manager.rs's `FirecrackerLauncher`,
+/// which points both at a per-VM log file) - discarding it would mean
+/// that output has nowhere to go.
 pub fn spawn_and_monitor(
     binary: &str,
     args: &[String],
     id: String,
+    stdout: Stdio,
+    stderr: Stdio,
     on_exit: Sender<ProcessEvent>,
 ) -> io::Result<ProcessHandle> {
     let child: Child = Command::new(binary)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()?;
 
     let pid = child.id();
@@ -111,7 +120,15 @@ mod tests {
     #[test]
     fn reports_natural_exit_with_success() {
         let (tx, rx) = mpsc::channel();
-        spawn_and_monitor("true", &[], "vm-a".to_string(), tx).unwrap();
+        spawn_and_monitor(
+            "true",
+            &[],
+            "vm-a".to_string(),
+            Stdio::null(),
+            Stdio::null(),
+            tx,
+        )
+        .unwrap();
 
         let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         match event {
@@ -125,7 +142,15 @@ mod tests {
     #[test]
     fn reports_natural_exit_with_failure() {
         let (tx, rx) = mpsc::channel();
-        spawn_and_monitor("false", &[], "vm-b".to_string(), tx).unwrap();
+        spawn_and_monitor(
+            "false",
+            &[],
+            "vm-b".to_string(),
+            Stdio::null(),
+            Stdio::null(),
+            tx,
+        )
+        .unwrap();
 
         let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         match event {
@@ -136,8 +161,15 @@ mod tests {
     #[test]
     fn terminate_causes_the_monitor_to_report_exit() {
         let (tx, rx) = mpsc::channel();
-        let handle =
-            spawn_and_monitor("sleep", &["30".to_string()], "vm-c".to_string(), tx).unwrap();
+        let handle = spawn_and_monitor(
+            "sleep",
+            &["30".to_string()],
+            "vm-c".to_string(),
+            Stdio::null(),
+            Stdio::null(),
+            tx,
+        )
+        .unwrap();
 
         handle.terminate().unwrap();
 
@@ -157,8 +189,15 @@ mod tests {
         // `sleep` doesn't trap SIGTERM specially, but this exercises the
         // "escalate to kill" path a real launcher would use after a
         // grace period the process didn't respond to in time.
-        let handle =
-            spawn_and_monitor("sleep", &["30".to_string()], "vm-d".to_string(), tx).unwrap();
+        let handle = spawn_and_monitor(
+            "sleep",
+            &["30".to_string()],
+            "vm-d".to_string(),
+            Stdio::null(),
+            Stdio::null(),
+            tx,
+        )
+        .unwrap();
 
         handle.kill().unwrap();
 
