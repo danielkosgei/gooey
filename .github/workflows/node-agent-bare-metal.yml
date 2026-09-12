@@ -122,6 +122,31 @@ jobs:
           else
             echo "Direct ip tuntap add ALSO failed with the same error - not node-agent-specific"
           fi
+          # The repro above proves this is a genuine environment
+          # permission issue, not something specific to how node-agent
+          # spawns its child process - every capability precondition the
+          # kernel's own exec formula cares about checks out (NoNewPrivs,
+          # file caps, bounding set, no nosuid, init_user_ns), so the
+          # remaining likely explanations are an LSM (AppArmor/SELinux)
+          # silently denying the ioctl regardless of capabilities, or
+          # something that would block even root outright.
+          echo "AppArmor status:"
+          aa-status 2>&1 || echo "(aa-status not available/not enabled)"
+          echo "SELinux status:"
+          getenforce 2>&1 || echo "(getenforce not available/not enabled)"
+          echo "Recent kernel log (LSM/audit denials near the failure, if any):"
+          journalctl -k --no-pager -n 100 2>&1 || dmesg 2>&1 | tail -100 || echo "(no kernel log access)"
+          echo "Root-level repro (only if this runner has passwordless sudo cached):"
+          if sudo -n true 2>/dev/null; then
+            if sudo -n ip tuntap add dev tapdiag5root mode tap; then
+              echo "OK: root CAN create a tap device - this is specific to the unprivileged path, not systemic"
+              sudo -n ip tuntap del dev tapdiag5root mode tap
+            else
+              echo "Root ALSO cannot create a tap device - this is systemic, not a capability/user issue at all"
+            fi
+          else
+            echo "(no passwordless sudo cached - skipping root-level repro)"
+          fi
 
       - name: Fetch firecracker
         run: |
