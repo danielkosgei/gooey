@@ -80,8 +80,8 @@ chmod +x "$STAGING/release/entrypoint.sh"
 
 content_bytes="$(du -sb "$STAGING" | cut -f1)"
 # 25% headroom over staged content for ext4 metadata (inode table,
-# journal, block bitmaps), plus a fixed minimum so small releases don't
-# produce a filesystem too small for ext4's own bookkeeping to fit in.
+# block bitmaps), plus a fixed minimum so small releases don't produce
+# a filesystem too small for ext4's own bookkeeping to fit in.
 size_mb=$(( (content_bytes * 5 / 4 / 1024 / 1024) + 8 ))
 # Same `set -e` trap as above: a bare `[ cond ] && action` aborts the
 # script when cond is false, which is the common case here (any real
@@ -92,7 +92,15 @@ fi
 
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_FILE"
-mkfs.ext4 -q -F -b 4096 -m 0 -L rootfs -d "$STAGING" "$OUT_FILE" "${size_mb}M"
+# No journal (-O ^has_journal): a real boot showed "EXT4-fs (vda):
+# recovery complete" on every single boot - a journal replay running
+# even though this is a freshly built, single-boot appliance image
+# with no prior crash to recover from. This rootfs is built fresh
+# every time and never needs crash-consistency guarantees a
+# general-purpose disk would (see docs/design.md #4) - skipping the
+# journal removes that replay from the boot-time budget entirely, at
+# no real cost for a purpose-built image like this one.
+mkfs.ext4 -q -F -O ^has_journal -b 4096 -m 0 -L rootfs -d "$STAGING" "$OUT_FILE" "${size_mb}M"
 
 actual_bytes="$(stat -c%s "$OUT_FILE" 2>/dev/null || stat -f%z "$OUT_FILE")"
 sha256sum "$OUT_FILE" | tee "$OUT_FILE.sha256"
