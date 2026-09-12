@@ -1,0 +1,21 @@
+[package]
+name = "init"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2.189"
+
+# Built for x86_64-unknown-linux-musl (static, no libc.so in the rootfs)
+# and optimized for boot-time/image-size, not compile time - see
+# image-pipeline/docs/design.md.
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

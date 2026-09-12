@@ -26,7 +26,7 @@ repos:
     rev: v0.10.0
     hooks:
       - id: shellcheck
-        files: ^wireguard/.*\.sh$
+        files: ^(wireguard|image-pipeline)/.*\.sh$
 
   - repo: local
     hooks:
@@ -77,4 +77,18 @@ repos:
         language: system
         entry: cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
         files: ^cli/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-fmt-image-pipeline-init
+        name: cargo fmt --check (image-pipeline/init)
+        language: system
+        entry: cargo fmt --manifest-path image-pipeline/init/Cargo.toml -- --check
+        files: ^image-pipeline/init/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy-image-pipeline-init
+        name: cargo clippy (image-pipeline/init)
+        language: system
+        entry: cargo clippy --manifest-path image-pipeline/init/Cargo.toml --all-targets -- -D warnings
+        files: ^image-pipeline/init/.*\.rs$
         pass_filenames: false

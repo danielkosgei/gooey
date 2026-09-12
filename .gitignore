@@ -15,3 +15,6 @@ dist/
 # Erlang/Gleam - can land at the repo root when a distributed-Erlang test
 # node crashes, not just inside control-plane/
 erl_crash.dump
+
+# image-pipeline build outputs (vmlinux, busybox, init, rootfs.ext4, ...)
+/image-pipeline/out/

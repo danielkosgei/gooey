@@ -1,0 +1,82 @@
+name: image-pipeline
+
+on:
+  push:
+    paths:
+      - "image-pipeline/**"
+      - "control-plane/**" # the pipeline's own end-to-end test exports a real
+                            # erlang-shipment from control-plane - a change to
+                            # its release shape should re-run this too
+      - ".github/workflows/image-pipeline.yml"
+  pull_request:
+    paths:
+      - "image-pipeline/**"
+      - "control-plane/**"
+      - ".github/workflows/image-pipeline.yml"
+
+jobs:
+  init-crate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: image-pipeline/init
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo build
+      - run: cargo test
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  build-and-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.18.1"
+          rebar3-version: "3"
+
+      - name: Export a real erlang-shipment from control-plane
+        run: gleam export erlang-shipment
+        working-directory: control-plane
+
+      - name: Build init
+        run: ./init/build.sh
+        working-directory: image-pipeline
+
+      - name: Build busybox
+        run: ./busybox/build.sh
+        working-directory: image-pipeline
+
+      - name: Build kernel
+        run: ./kernel/build.sh
+        working-directory: image-pipeline
+
+      - name: Build rootfs
+        run: |
+          RELEASE_DIR="$GITHUB_WORKSPACE/control-plane/build/erlang-shipment" ./rootfs/build-rootfs.sh
+        working-directory: image-pipeline
+
+      - name: Verify image size (<50MB, always runs)
+        run: ./verify/check-image-size.sh
+        working-directory: image-pipeline
+
+      - name: Verify boot time (<300ms median, needs /dev/kvm)
+        run: ./verify/boot-time-test.sh
+        working-directory: image-pipeline
+
+      - name: Upload built images
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-pipeline-out
+          path: |
+            image-pipeline/out/vmlinux
+            image-pipeline/out/rootfs.ext4
+            image-pipeline/out/*.sha256
+          retention-days: 7

@@ -56,6 +56,7 @@ towards staying merged for now.
 | Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
 | Node agent | [`node-agent/`](node-agent/) | Rust | In progress | Firecracker microVM lifecycle (boot/stop/monitor, image cache, tap networking) is implemented; receiving placement decisions from the control plane isn't wired up yet (exposes its own HTTP API for that instead of distributed Erlang - see [its docs](node-agent/docs/design.md)). Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
+| Image pipeline | [`image-pipeline/`](image-pipeline/) | Rust + shell/Docker | In progress | Builds the minimal kernel + rootfs image node-agent boots every Firecracker microVM from (init process, reproducible kernel/rootfs builds, size/boot-time verification). See [its docs](image-pipeline/docs/design.md). |
 | Web UI | [`web/`](web/) | Undecided | Placeholder | Dashboard for orgs/projects/apps/deploys. Stack not yet chosen — see [`web/README.md`](web/README.md). |
 
 "Placeholder" means: the directory exists, the toolchain builds a
@@ -138,6 +139,6 @@ Not yet built — see [`web/README.md`](web/README.md).
   or `edge-proxy/`'s checks. Run `pre-commit install` once per clone, or
   `pre-commit run --all-files` to check everything on demand.
 - **CI**: each component gets its own path-scoped workflow under
-  `.github/workflows/` (only `control-plane.yml` exists so far, since it's
-  the only component with real CI needs yet). Wiring up the rest, and any
-  cross-repo CI concerns, is tracked separately.
+  `.github/workflows/` (`control-plane.yml` and `image-pipeline.yml` exist
+  so far, since those are the components with real CI needs yet). Wiring
+  up the rest, and any cross-repo CI concerns, is tracked separately.
