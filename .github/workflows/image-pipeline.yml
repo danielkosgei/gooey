@@ -62,6 +62,10 @@ jobs:
         run: ./busybox/build.sh
         working-directory: image-pipeline
 
+      - name: Build erlang runtime
+        run: ./erlang/build.sh
+        working-directory: image-pipeline
+
       - name: Build kernel
         run: ./kernel/build.sh
         working-directory: image-pipeline
@@ -100,12 +104,36 @@ jobs:
     needs: build-and-verify
     runs-on: [self-hosted, kvm]
     timeout-minutes: 10
+    # download-artifact needs actions:read explicitly - the default
+    # GITHUB_TOKEN doesn't have it for this runner (found via a real
+    # "HTTP 403: Resource not accessible by integration" failure here,
+    # not guessed). node-agent-bare-metal.yml already needed the exact
+    # same grant for the same reason - see its own comment.
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
-        with:
-          name: image-pipeline-out
-          path: image-pipeline/out
+
+      # `actions/download-artifact@v4` fails outright on this runner -
+      # `Unable to make request: ETIMEDOUT` from its own `ListArtifacts`
+      # call, reproduced on two separate dispatches, not a one-off blip
+      # (found via a real dispatch against this exact runner, not
+      # guessed). `node-agent-bare-metal.yml` already hit a different
+      # failure mode from the same action on the same class of runner
+      # (`Resource not accessible by integration`) and worked around it
+      # the same way - `gh run download` doesn't go through whatever
+      # this runner's network can't reach.
+      - name: Download build-and-verify artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p image-pipeline/out
+          gh run download "${{ github.run_id }}" \
+            -n image-pipeline-out \
+            -D image-pipeline/out
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - run: ./verify/boot-time-test.sh
         working-directory: image-pipeline
 

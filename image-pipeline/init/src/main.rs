@@ -41,6 +41,12 @@ use std::process::Command;
 /// Where rootfs/build-rootfs.sh stages the erlang-shipment tree.
 const RELEASE_ENTRYPOINT: &str = "/release/entrypoint.sh";
 
+/// Where rootfs/build-rootfs.sh stages the Erlang/OTP runtime
+/// (erlang/build.sh's own --prefix=/erlang) - entrypoint.sh's own `exec
+/// erl ...` (see erlang/Dockerfile) relies on finding it via PATH, same
+/// as its `dirname` call relies on BusyBox already being there.
+const ERLANG_BIN_DIR: &str = "/erlang/bin";
+
 /// Matches node-agent's boot_args (`console=ttyS0 ...` - see
 /// node-agent/src/vm_manager.rs's `configure_and_start`). Not read from
 /// the kernel cmdline here: init doesn't need to parse `console=` itself
@@ -66,7 +72,7 @@ fn main() {
     let child = match Command::new("/bin/sh")
         .arg(RELEASE_ENTRYPOINT)
         .arg("run")
-        .env("PATH", "/bin:/sbin")
+        .env("PATH", format!("/bin:/sbin:{ERLANG_BIN_DIR}"))
         .spawn()
     {
         Ok(child) => child,

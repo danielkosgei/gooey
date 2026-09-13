@@ -172,7 +172,12 @@ round-trip, not one long-lived transaction.
   beyond ash's own builtins - see `image-pipeline/docs/design.md` §5 for
   the audit. That same fix pass also found the deploy-target rootfs has
   no Erlang runtime bundled at all (`erl` itself isn't found, separate
-  from any BusyBox applet) - left as its own larger follow-up, tracked
-  in `image-pipeline/docs/design.md` §6, and still doesn't block this
-  task (the verification above runs a clean `erlang:29-slim` container,
-  not that rootfs).
+  from any BusyBox applet) - **also fixed**: `image-pipeline/erlang/`
+  now builds and bundles a minimal Erlang/OTP runtime matching the same
+  OTP 29 major version this pipeline pins, staged onto `PATH` inside the
+  guest - see `image-pipeline/docs/design.md` §2d for what's bundled and
+  why, and §5/§6 for what was verified against a real boot. The
+  verification above still runs a clean `erlang:29-slim` container, not
+  that rootfs - this note is about the deploy-target rootfs specifically,
+  which is a materially different (and now much better-verified)
+  environment.
