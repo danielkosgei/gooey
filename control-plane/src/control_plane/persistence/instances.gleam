@@ -64,6 +64,24 @@ pub fn update_status(
   }
 }
 
+/// Repoints an instance at the release it's actually running - unlike
+/// a cold deploy (a brand-new `Instance` row per release), a hot
+/// upgrade keeps the same instance alive and just changes what code it
+/// runs, so `control_plane/hot_upgrade.gleam` calls this once an
+/// attempt reaches `Permanent` rather than creating a new row.
+pub fn update_release(
+  db: pog.Connection,
+  id: InstanceId,
+  release_id: ReleaseId,
+) -> Result(Instance, PersistenceError) {
+  case sql.update_instance_release(db, id.uuid, release_id.uuid) {
+    Ok(pog.Returned(_, [row])) -> Ok(from_update_release_row(row))
+    Ok(pog.Returned(_, [])) -> Error(error.NotFound)
+    Ok(_) -> Error(error.Other("expected at most one row"))
+    Error(err) -> Error(error.from_query_error(err))
+  }
+}
+
 pub fn get_by_id(
   db: pog.Connection,
   id: InstanceId,
@@ -144,6 +162,17 @@ fn from_create_row(row: sql.CreateInstanceRow) -> Instance {
 }
 
 fn from_update_row(row: sql.UpdateInstanceStatusRow) -> Instance {
+  Instance(
+    InstanceId(row.id),
+    ids.PlacementId(row.placement_id),
+    ids.NodeId(row.node_id),
+    ids.ReleaseId(row.release_id),
+    from_sql_status(row.status),
+    row.started_at,
+  )
+}
+
+fn from_update_release_row(row: sql.UpdateInstanceReleaseRow) -> Instance {
   Instance(
     InstanceId(row.id),
     ids.PlacementId(row.placement_id),

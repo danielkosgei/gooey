@@ -143,6 +143,82 @@ pub fn stop_vm(
   }
 }
 
+pub type HotUpgradeRequest {
+  HotUpgradeRequest(
+    release_name: String,
+    current_vsn: String,
+    new_vsn: String,
+    package_source: String,
+    package_sha256: String,
+  )
+}
+
+pub type HotUpgradeResult {
+  /// `release_handler:install_release/2` and `make_permanent/1` both
+  /// succeeded, guest-side - the new code is live and durable across a
+  /// future restart.
+  Permanent
+  /// The guest agent (or node-agent's own relay to it) refused/failed
+  /// somewhere along the way - `reason` is whatever free-text detail
+  /// is available (node-agent's own error, or the guest agent's
+  /// `FAILED <reason>` line, passed through opaque exactly like
+  /// `VmStatus.Crashed`'s own reason).
+  UpgradeFailed(reason: String)
+}
+
+/// `POST /vms/:id/hot-upgrade` - relays a hot-upgrade package to the
+/// VM's own guest agent (`priv/guest_agent/gooey_upgrade_agent.erl`,
+/// running inside the tenant's own BEAM node) over node-agent's local
+/// link to that guest (see that module's own doc comment on why this
+/// has to go through node-agent rather than control-plane reaching the
+/// guest directly). Synchronous, like `start_vm`: node-agent doesn't
+/// return until the guest agent has replied with a final `OK`/`FAILED`
+/// line - there's no separate polling step the way `start_vm` needs
+/// `wait_for_healthy` for, since the guest agent's own reply already
+/// *is* the outcome, not just "request accepted."
+pub fn hot_upgrade(
+  client: Client,
+  vm_id: String,
+  request: HotUpgradeRequest,
+) -> Result(HotUpgradeResult, ClientError) {
+  use response <- result.try(send(
+    client,
+    http.Post,
+    "/vms/" <> vm_id <> "/hot-upgrade",
+    json.to_string(encode_hot_upgrade_request(request)),
+  ))
+  case response.status {
+    200 -> decode_hot_upgrade_result(response.body)
+    404 -> Error(NotFound)
+    status -> Error(UnexpectedResponse(status, response.body))
+  }
+}
+
+fn encode_hot_upgrade_request(request: HotUpgradeRequest) -> Json {
+  json.object([
+    #("release_name", json.string(request.release_name)),
+    #("current_vsn", json.string(request.current_vsn)),
+    #("new_vsn", json.string(request.new_vsn)),
+    #("package_source", json.string(request.package_source)),
+    #("package_sha256", json.string(request.package_sha256)),
+  ])
+}
+
+fn decode_hot_upgrade_result(
+  body: String,
+) -> Result(HotUpgradeResult, ClientError) {
+  let decoder = {
+    use status <- decode.field("status", decode.string)
+    use detail <- decode.field("detail", decode.string)
+    decode.success(#(status, detail))
+  }
+  case json.parse(body, decoder) {
+    Ok(#("permanent", _)) -> Ok(Permanent)
+    Ok(#(_, detail)) -> Ok(UpgradeFailed(detail))
+    Error(err) -> Error(DecodeFailed(string.inspect(err)))
+  }
+}
+
 pub fn healthz(client: Client) -> Result(Nil, ClientError) {
   use response <- result.try(send(client, http.Get, "/healthz", ""))
   case response.status {

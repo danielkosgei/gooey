@@ -1,0 +1,351 @@
+# Hot code upgrade deploy strategy
+
+`control_plane/hot_upgrade.gleam` is the second deploy mode: instead of
+booting a brand-new microVM (`deploy.deploy_cold`), it pushes a new
+release's code into an **already-running** node and drives OTP's
+`release_handler` through a real, in-place code swap - no VM restart, no
+process restart for anything the appup didn't touch. It consumes
+`hotupgrade.gleam`'s own `Report`/relup output (the "release-to-release
+code diffing" task) exactly as that task's own docs said the next one
+would, and mirrors `deploy.gleam`'s `Deps`-injection shape without reusing
+it directly - a hot upgrade targets *existing* instances (no scheduler
+placement, no new rootfs image, no cutover/draining), different enough in
+shape that force-fitting it into the cold-deploy pipeline would cost more
+clarity than it saves.
+
+**This still isn't a magic "zero-risk" path.** `hotupgrade.gleam`'s own
+bias carries all the way through here: anything the diff can't confidently
+call safe is `RequiresColdDeploy`, and this module never attempts a
+partial or best-effort upgrade over that refusal.
+
+## The reachability problem, and how it's actually solved
+
+The task brief's own suggested design assumed control-plane could reach a
+node-agent-managed VM directly (originally via distributed Erlang, later
+just "some RPC"). Neither is true, for the same reason `deploy/
+node_agent_client.gleam`'s own doc comment already gives for cold deploys:
+node-agent is a plain Rust process that never joins the BEAM cluster, and
+control-plane only ever reaches it over HTTP, on the node's WireGuard
+overlay address.
+
+That's one hop short of what a hot upgrade needs, though: `release_handler`
+only operates on **its own node's own code** - something has to actually
+run *inside* the tenant's own BEAM VM to call `set_unpacked`/
+`install_release`/`make_permanent`. Two more real constraints rule out the
+obvious answers:
+
+- The guest VM's own IP (`node-agent/src/network.rs`'s `tap_addresses`,
+  `172.16.<node_slot>.0/24`) is **not** reachable over the WireGuard mesh
+  today - that's the "known gap" `network.rs`'s own module doc already
+  names (`AllowedIPs` would need to cover a node's whole VM range, not
+  just its own host address). So control-plane can't reach the guest
+  directly even with a network client of its own.
+- node-agent, however, **shares a host** with every VM it starts - the
+  tap device's host-side address and the guest's own address are the two
+  ends of the same point-to-point `/30`, entirely local to that host, no
+  mesh routing involved at all. node-agent already has a routable path to
+  the guest with zero networking changes.
+
+So the chain is **control-plane -(HTTP, existing)-> node-agent -(new, TCP
+over the local tap link)-> a small agent running inside the guest's own
+BEAM node**. node-agent still never joins distributed Erlang - the guest
+agent speaks a tiny, dependency-free, hand-rolled protocol instead (see
+below), matching node-agent's own "no deps beyond what's strictly needed"
+philosophy (`node-agent/src/http.rs`'s own doc comment makes the same
+tradeoff for its *inbound* API).
+
+## `priv/guest_agent/gooey_upgrade_agent.erl`
+
+A single, dependency-free Erlang module (`gen_tcp`, `erl_tar`,
+`release_handler`, `application` - nothing else) that `hot_upgrade.gleam`
+compiles with a plain `erlc` and stages into **every** deployed release's
+own shipment, cold or hot (`stage_guest_agent`, called from
+`deploy.gleam`'s own cold-deploy pipeline too - see below) - so a release
+is always hot-upgrade-ready the moment it's running, not just the ones
+that happen to go through `deploy_hot` first.
+
+**How it rides along with zero changes to `image-pipeline`**: it's staged
+at `gooey_agent/ebin/` inside the shipment - a plain top-level `<app>/ebin`
+directory, exactly the shape entrypoint.sh's own `-pa "$BASE"/*/ebin` glob
+(see `control-plane/build/erlang-shipment/entrypoint.sh`, gleam's own
+generated dispatcher) already picks up automatically. The *only*
+entrypoint.sh edit needed is prepending `gooey_upgrade_agent:start(), ` to
+its `-eval` argument, so the agent starts (and returns immediately - it
+just spawns a listener) before `$PACKAGE@@main:run($PACKAGE)` takes over
+the same expression. `stage_guest_agent` makes this one, idempotent, text
+edit directly - no image-pipeline rootfs/init/boot-flag changes at all.
+
+It listens on a fixed TCP port (`4499`) for one request/reply, connection
+closed after:
+
+```text
+-> HOTUPGRADE <release_name> <current_vsn> <new_vsn> <package_len>\n
+-> <package_len bytes: a gzip tar - start.{rel,boot,script}, relup, apps/<app>-<vsn>/ebin/*>
+<- OK <new_vsn>\n            (or)
+<- FAILED <reason>\n
+```
+
+Deliberately not HTTP or JSON: node-agent (the only client) is plain Rust
+with no reason to add a JSON dependency just for this, and every field is
+already whitespace-free.
+
+### What it actually does, per request
+
+1. Extracts the package into `<root>/versions/<new_vsn>/`.
+2. `ensure_release_handler_ready/3` - bootstraps `release_handler`'s own
+   bookkeeping for the *currently running* release (see "Four real bugs"
+   below for why this has to happen in a very specific order).
+3. Copies `relup` and `start.boot` into `<root>/releases/<new_vsn>/`.
+4. `release_handler:set_unpacked/2`, then `install_release/2` - this is
+   the actual hot-swap: `code:load_binary`/`sys:change_code`, driven
+   entirely by the relup's own instructions. Its own built-in
+   revert-on-failed-install behaviour is what gives this the "abort and
+   revert to the old release" safety net the task brief asks for - no
+   extra rollback logic was written here, on purpose (the task brief's
+   own gotcha: don't build the fancier automatic-rollback/retry logic
+   this task doesn't own).
+5. `release_handler:make_permanent/1` - so the change survives a future
+   node restart.
+
+Any exception anywhere in that sequence is caught and reported as
+`FAILED <reason>` - the caller (node-agent, then control-plane) always
+gets a real answer, never a hung connection.
+
+## Four real bugs, found only by running this against a real node
+
+Every one of these was found empirically (`beam_lib:chunks(..., 
+[abstract_code])` + `erl_prettypr` to read `release_handler`'s own
+decompiled source when its behaviour didn't match the docs, the same
+technique `hotupgrade.gleam`'s own `beam_analysis.erl` uses on tenant
+code) - not assumed, and not left as "should work" without a real fixture
+proving it. `test/control_plane/hot_upgrade_agent_test.gleam` is what
+caught all four, one at a time, exactly as intended.
+
+1. **`release_handler`'s gen_server reads `sasl`'s `releases_dir` env
+   once, at `sasl`'s own startup** - not from whatever arguments
+   `create_RELEASES/4` happens to be called with later, and not
+   re-read on demand. Starting `sasl` before a `RELEASES` file exists
+   makes `release_handler` bootstrap itself against a bogus default (this
+   OTP install's own version number, "29" here) that no later
+   `create_RELEASES` call can undo. Fix: `ensure_release_handler_ready/3`
+   writes the *current* release's `RELEASES` file **before** ever
+   starting `sasl` - deferred to the first hot-upgrade request, since
+   this node was never booted via `-boot` and `Name`/`CurrentVsn` aren't
+   known any earlier than that.
+2. **`create_RELEASES/4` and `set_unpacked/2` both unconditionally append
+   `App-Vsn` to whatever directory their `AppDirs` entries give** - the
+   directory they want is the *parent* of a real `App-Vsn/ebin`, not the
+   app's own directory. Fine for `kernel`/`stdlib`/`sasl` (already laid
+   out that way on any real OTP install) but wrong for gleam's own
+   shipment layout (`<app>/ebin`, no version suffix at all). Fixed two
+   different ways for the two different releases involved: the
+   *currently running* one gets a one-time, conventionally-named copy of
+   its real `ebin` (`current_app_dir/2` - not a symlink, since this file
+   is tested on a Windows dev sandbox where an unprivileged symlink isn't
+   a safe assumption, even though the real Linux deployment target would
+   have been fine either way); the *new* release just gets packaged with
+   the right naming to begin with (`hot_upgrade.gleam`'s own `stage_app`
+   writes `apps/<app>-<vsn>/ebin`), no workaround needed there at all.
+3. **`install_release/2` looks for `relup` at
+   `<releases_dir>/<NewVsn>/relup`** - confirmed by reading
+   `release_handler`'s own `do_get_rh_script/4`: it tries an
+   upgrade-shaped read there first (`{ToVsn, UpFromList, _}`, exactly
+   what `systools:make_relup` produces) and only falls back to
+   `<releases_dir>/<CurrentVsn>/relup` as a *downgrade*-shaped read if
+   that's missing. An early version of this file copied relup to the
+   wrong (current-version) directory and hit `{bad_relup_file, _}` for
+   real before landing on this fix.
+4. **`install_release/2` also needs a boot script**,
+   `<releases_dir>/<NewVsn>/start.boot` - something `hotupgrade.gleam`'s
+   own `relup.gleam` never had a reason to produce (that task's own job
+   stopped at `.appup`/`relup` generation). `hot_upgrade_ffi.erl` adds
+   the one missing FFI call this needs, `systools:make_script/2`, and
+   `package_upgrade` names the generated `.rel`/`.boot`/`.script`
+   `start.*` specifically so they land at the fixed name
+   `release_handler` expects with no rename step.
+
+## Packaging (`hot_upgrade.gleam`'s `package_upgrade`)
+
+Reuses `hotupgrade.diff_releases`'s own `work_dir/new` (a full copy of the
+new shipment, `.appup` files already written into every changed app) and
+`relup` output directly - no changes to that module were needed. Builds a
+gzip tar:
+
+```text
+start.rel            <- the new release's .rel (renamed from work_dir's own)
+start.boot            <- systools:make_script/2's own output
+start.script
+relup                 <- copied straight from hotupgrade.diff_releases's own output
+apps/<app>-<vsn>/ebin/*  <- every app's full new ebin - not just the changed
+                            ones, so the guest agent's own set_unpacked/2
+                            AppDirs is one uniform, freshly-extracted
+                            location per app, no mixing "new" and
+                            "wherever the old shipment already has it"
+```
+
+## Orchestration (`hot_upgrade.deploy_hot`)
+
+1. Fetches the target app+region's current `Placement` and the release
+   it's currently pointed at, plus the new release - both must be
+   `Built`.
+2. Downloads and extracts both artifacts, stages the guest agent into the
+   new one (`stage_guest_agent` - belt-and-suspenders; `deploy_cold`
+   already does this for every release, but a hot upgrade doesn't assume
+   the new release necessarily went through a cold deploy first).
+3. Runs `hotupgrade.diff_releases`. `RequiresColdDeploy` short-circuits
+   here with the full blocking list - the caller's job to fall back to
+   `deploy.deploy_cold`, never attempted automatically by this module.
+4. Packages the result, uploads it to the same object storage cold
+   deploys already use (mirroring `deploy.gleam`'s own
+   `build_and_upload_rootfs`/`rootfs_image_url` pattern exactly, down to
+   the injectable `package_url` function for testability).
+5. For every currently-`Running` instance of the app+region on the *old*
+   release: records a `hot_upgrade_attempts` row (`Pending`), calls
+   node-agent's `POST /vms/:id/hot-upgrade`, and updates that row to
+   `Permanent`/`Failed` based on the real reply - on `Permanent`, also
+   repoints `instances.release_id` at the new release (the only place
+   that column is ever updated after creation; unlike a cold deploy, a
+   hot upgrade keeps the *same* instance/process alive rather than
+   creating a new row).
+
+A partial failure across multiple instances is **not** rolled back - each
+instance's own `hot_upgrade_attempts` history is the record of what
+actually happened, and an instance that reached `Permanent` stays there
+even if a later one in the same call fails. Automatic retry/rollback
+across instances is explicitly the separate, still-Backlog "connection-
+draining safeguards"/"automatic rollback" tasks - not built here, per the
+task brief's own scope line.
+
+## Persistence
+
+`hot_upgrade_attempts` (migration `20260913194432`) - one row per attempt,
+not one row updated in place per instance: a failed attempt followed by a
+cold-deploy fallback, or a retried hot upgrade, both want their own
+history rather than overwriting what happened before, the same reasoning
+`releases.previous_release_id` chains already use. Status values are
+`queued`/`installed`/`permanent`/`errored` on disk (not
+`pending`/.../`failed`) purely to dodge a squirrel-generated Gleam name
+collision with `release_status`'s own `Pending`/`Failed` constructors in
+the same generated module - the exact problem migration `20260913170630`
+already hit and fixed the same way for `instance_status`.
+`persistence/hot_upgrade_attempts.gleam`'s own `AttemptStatus` type still
+calls these `Pending`/`Failed` at the application level.
+
+## node-agent changes
+
+- `POST /vms/:id/hot-upgrade` (`api.rs`) - takes the same shape as
+  `POST /vms`: fetch-and-verify the package via the existing
+  content-addressed `ImageCache` (a new `ImageKind::HotUpgradePackage`,
+  otherwise identical to how the boot-time kernel/rootfs/erts images are
+  already handled), then relay it to the guest.
+- `hotupgrade.rs` - the actual TCP relay: connects to the VM's guest IP
+  (`VmManager::guest_ip`, a thin wrapper around
+  `network::tap_addresses` - a pure function of `(node_id, vm_id)`, no
+  new state to track) on the guest agent's fixed port, sends the header
+  + package bytes, blocks for the one reply line.
+- The hot-upgrade route always returns HTTP `200` with a
+  `{"status": "permanent"|"failed", "detail": "..."}` body - the HTTP
+  request itself succeeding is a separate question from whether the
+  *upgrade* succeeded, the same shape `VmSummary`'s own
+  `Crashed(reason)` already uses for "well-formed body describes the
+  outcome" rather than mapping every non-happy-path onto an HTTP status
+  code.
+
+## What this could and couldn't verify here
+
+**Verified for real, against a real node, not simulated**:
+`test/control_plane/hot_upgrade_agent_test.gleam` compiles a real
+gen_server (`counter_srv`, plain Erlang, not `gleam_otp`'s own actor - see
+`hotupgrade_test.gleam`'s own doc comment for why) and a real touched
+module (`helper_mod`) into two real shipment-shaped directories, boots
+"the guest" as a genuinely separate OS process running the real,
+unmodified `gooey_upgrade_agent.erl`, drives it through a real hot upgrade
+over a real TCP connection, and confirms:
+
+- The untouched process's **pid is bit-for-bit identical** before and
+  after - proof nothing restarted it.
+- Its **in-memory state survives** (a counter bumped to `2` before the
+  upgrade reads back `2` after, not reset to its `init` default `0`).
+- The touched module's **new code is what's actually running**
+  (`helper_mod:marker()` reads `"v2"` after, `"v1"` before).
+
+`test/control_plane/hot_upgrade_test.gleam` separately covers
+`stage_guest_agent` (real compile, real entrypoint.sh patch, confirmed
+idempotent) and `package_upgrade` (real tar, extracted and checked for
+every expected member) directly, since the agent-verification test above
+boots the guest by hand and never exercises either.
+`node-agent/src/hotupgrade.rs` and the new `api.rs` route have their own
+real-socket unit/integration tests (a real `TcpListener` standing in for
+the guest agent, matching every other node-agent module's own testing
+convention).
+
+**Not verified here, and why** (the same "verify what's verifiable, name
+what isn't" precedent as `node-agent/docs/design.md` §5c and
+`deploy/rootfs_builder.gleam`'s own doc comment):
+
+- **A real Firecracker microVM boot with the patched entrypoint.sh and
+  the guest agent actually starting inside it** - no `/dev/kvm` in this
+  sandbox, the same gap that's blocked real-VM verification for every
+  node-agent-adjacent task so far. Before relying on this in production,
+  run it against real KVM hardware with a real Firecracker binary and a
+  real image pair, exactly as `node-agent/docs/design.md` §5c already
+  asks for the cold-deploy path.
+- **node-agent's own relay over the guest's real tap-device link** -
+  `hotupgrade.rs`'s own tests use a real `TcpListener` on `127.0.0.1`
+  standing in for the guest, not a real point-to-point `/30` (which
+  needs a real tap device, which needs the VM boot above).
+- One Windows-dev-sandbox-only wrinkle, not a real bug:
+  `release_handler:make_permanent/1` on `{win32, nt}` (confirmed by
+  decompiling its own abstract code) also tries to update a Windows
+  *service* registration via `erlsrv` - real deployment-target Linux
+  never runs that branch at all (`case os:type() of {win32, nt} -> ...;
+  _ -> ok end`, straight from `release_handler`'s own source), but this
+  dev sandbox does, and there's no real Windows service backing a plain
+  `erlc`-compiled test node. `hot_upgrade_agent_test.gleam` accepts that
+  *specific*, named failure as a pass (`install_release` - the actual
+  hot-swap - has already fully succeeded by the time it can even occur)
+  rather than masking it with a broader catch-all.
+
+## Deliberately out of scope (this task's, not this module's job)
+
+- **Connection draining** - an in-place code load doesn't kill
+  connections on its own, but if a module change affects how in-flight
+  requests are handled mid-upgrade, that's undefined behaviour until the
+  separate "connection-draining safeguards" task lands. Worth knowing
+  before relying on this for a release that changes request-handling
+  code under real traffic.
+- **Automatic rollback/retry across instances or across a whole fleet** -
+  `release_handler`'s own single-node revert-on-failed-install is real
+  and free; anything beyond that (retrying a failed instance, rolling
+  back instances that already succeeded because a later one failed) is
+  the separate, still-Backlog "automatic rollback on failed hot upgrade"
+  task, per the task brief's own explicit scope line.
+- **Rollout ordering across a multi-node fleet** - `deploy_hot` upgrades
+  every matching instance in one pass, sequentially, in whatever order
+  `instances.list_for_placement` returns them. No canary/staged-rollout
+  policy exists yet; the placement engine and scheduler weren't
+  consulted for this task, since a hot upgrade doesn't create or move any
+  placement.
+- **A specific `Extra` value for `{update, Mod, {advanced, Extra}}`** -
+  `hotupgrade.gleam`'s own `module_diff.gleam` already documents this as
+  always `[]`, a placeholder; unchanged by this task.
+
+## Where things live
+
+- `src/control_plane/hot_upgrade.gleam` - orchestration
+  (`deploy_hot`), staging (`stage_guest_agent`), and packaging
+  (`package_upgrade`).
+- `src/control_plane/hot_upgrade_ffi.erl` - the one extra FFI call this
+  task needed beyond `hotupgrade.gleam`'s own (`systools:make_script/2`).
+- `priv/guest_agent/gooey_upgrade_agent.erl` - the guest-side agent
+  itself.
+- `src/control_plane/persistence/hot_upgrade_attempts.gleam` - per-
+  instance attempt tracking.
+- `src/control_plane/deploy/node_agent_client.gleam`'s `hot_upgrade` -
+  the control-plane -> node-agent HTTP call.
+- `node-agent/src/hotupgrade.rs` - the node-agent -> guest TCP relay.
+- `node-agent/src/api.rs`'s `POST /vms/:id/hot-upgrade` route.
+- `test/control_plane/hot_upgrade_agent_test.gleam` - the real,
+  end-to-end zero-restart proof.
+- `test/control_plane/hot_upgrade_test.gleam` - `stage_guest_agent`/
+  `package_upgrade` unit coverage.

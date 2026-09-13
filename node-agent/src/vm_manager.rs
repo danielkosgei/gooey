@@ -99,6 +99,17 @@ pub trait Launcher: Send + Sync {
     fn release_crash_reason(&self, _vm_id: &str) -> Option<String> {
         None
     }
+
+    /// The guest's own point-to-point IP, if this launcher can compute
+    /// one - `network::tap_addresses` is a pure function of
+    /// (node_id, vm_id), so the real launcher never needs to look
+    /// anything up; `None` only for a launcher (tests) that has no
+    /// real network story at all. See `hotupgrade.rs`'s own doc
+    /// comment on why this is what makes a hot-upgrade relay reachable
+    /// with no WireGuard mesh changes needed.
+    fn guest_ip(&self, _vm_id: &str) -> Option<String> {
+        None
+    }
 }
 
 struct VmRecord {
@@ -240,6 +251,23 @@ impl VmManager {
             .map(|(id, record)| (id.clone(), record.status.clone()))
             .collect()
     }
+
+    /// The registered, currently-`Running` VM's guest IP - `None` for
+    /// an unknown or not-currently-running `vm_id` (relaying a
+    /// hot-upgrade package to a VM that isn't up makes no sense, so
+    /// `api.rs`'s own hot-upgrade route treats this the same as a
+    /// plain 404, matching every other `/vms/:id` route's own
+    /// not-found handling).
+    pub fn guest_ip(&self, vm_id: &str) -> Option<String> {
+        let is_running = matches!(
+            self.vms.lock().unwrap().get(vm_id).map(|r| &r.status),
+            Some(VmStatus::Running)
+        );
+        if !is_running {
+            return None;
+        }
+        self.launcher.guest_ip(vm_id)
+    }
 }
 
 /// The real launcher: fetches/verifies images, creates a tap device,
@@ -365,6 +393,10 @@ impl Launcher for FirecrackerLauncher {
         let console_log = std::fs::read_to_string(path).ok()?;
         parse_release_crash_reason(&console_log)
     }
+
+    fn guest_ip(&self, vm_id: &str) -> Option<String> {
+        Some(network::tap_addresses(&self.node_id, vm_id).guest_ip)
+    }
 }
 
 impl FirecrackerLauncher {
@@ -447,6 +479,12 @@ pub mod test_support {
     pub struct FakeLauncher {
         pub binary: String,
         pub args: Vec<String>,
+        /// What `guest_ip` returns for every VM this launcher starts -
+        /// `None` by default (most `VmManager` bookkeeping tests have no
+        /// reason to care), `Some(addr)` for a test that needs a real,
+        /// reachable stand-in for a guest (e.g. a hot-upgrade relay test
+        /// pointing this at a real local `TcpListener`).
+        pub guest_ip: Option<String>,
     }
 
     impl Default for FakeLauncher {
@@ -454,6 +492,7 @@ pub mod test_support {
             FakeLauncher {
                 binary: "sleep".to_string(),
                 args: vec!["30".to_string()],
+                guest_ip: None,
             }
         }
     }
@@ -473,6 +512,10 @@ pub mod test_support {
                 on_exit,
             )
             .map_err(|e| e.to_string())
+        }
+
+        fn guest_ip(&self, _vm_id: &str) -> Option<String> {
+            self.guest_ip.clone()
         }
     }
 
@@ -601,6 +644,7 @@ mod tests {
         let launcher = FakeLauncher {
             binary: "false".to_string(),
             args: vec![],
+            guest_ip: None,
         };
         let manager = VmManager::new(Arc::new(launcher));
         manager.start_vm(config("vm-5")).unwrap();

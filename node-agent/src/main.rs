@@ -5,6 +5,7 @@
 mod api;
 mod config;
 mod firecracker;
+mod hotupgrade;
 mod http;
 mod image_cache;
 mod network;
@@ -51,7 +52,14 @@ fn main() {
         config.listen_addr, config.node_id
     );
 
-    if let Err(e) = api::serve(listener, manager) {
+    // A second handle onto the same on-disk cache the launcher's own
+    // `ImageCache` uses - `ImageCache` is just a cheap `PathBuf`
+    // wrapper (see image_cache.rs), so this doesn't duplicate any
+    // actual cached bytes, just gives the API layer (hot-upgrade
+    // package fetches) its own handle independent of the launcher's.
+    let api_image_cache = ImageCache::new(config.image_cache_dir.clone());
+
+    if let Err(e) = api::serve(listener, manager, api_image_cache) {
         eprintln!("node-agent: server error: {e}");
         std::process::exit(1);
     }
