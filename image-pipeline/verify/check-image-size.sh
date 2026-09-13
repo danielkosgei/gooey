@@ -19,12 +19,12 @@ IMAGE="${1:-$(dirname "$0")/../out/rootfs.ext4}"
 # erts alone, the floor for *any* release with crypto support, is
 # ~28MB before even counting ssl/public_key/asn1), and the vendored
 # glibc closure it needs (~5MB) can't be trimmed further without
-# dropping TLS or crypto support real customer apps need. A real build
-# against control-plane's own erlang-shipment release measured 75 MiB
-# (54 MiB staged content + ext4 metadata overhead) - see
-# ../docs/design.md §4 for the full breakdown. 100 MiB leaves real
+# dropping TLS or crypto support real customer apps need. A real CI
+# build against control-plane's own clean erlang-shipment release
+# measured 63 MiB (44 MiB staged content + ext4 metadata overhead) -
+# see ../docs/design.md §4 for the full breakdown. 100 MiB leaves real
 # headroom above that for a bigger customer release than control-plane's
-# own 13MB one, not a number picked to just barely pass today's build.
+# own tiny one, not a number picked to just barely pass today's build.
 LIMIT_MIB=100
 
 [ -f "$IMAGE" ] || { echo "no such image: $IMAGE" >&2; exit 1; }

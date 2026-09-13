@@ -282,29 +282,36 @@ a hunt through the Dockerfiles.
   bundling a real ERTS became a known, confirmed hard requirement (not
   optional, not deferrable - without it, `erl` never resolves and BEAM
   never starts), 50MB stopped being reachable by any real trimming.
-  Real numbers, from a real build against control-plane's own
-  `erlang-shipment` release:
+  Real numbers, from CI's own build (`build-and-verify` in
+  `.github/workflows/image-pipeline.yml`) against a clean
+  `gleam export erlang-shipment` of control-plane - not a locally
+  reproduced one; an earlier version of this doc cited numbers from a
+  local rebuild whose `control-plane/build/` directory turned out to
+  carry stray packages (`eex`/`elixir`/`mix`) left over from unrelated
+  local experimentation, inflating the release - and by extension the
+  whole image - above what a real, from-scratch export actually
+  produces:
 
   | Component | Size |
   |---|---|
   | Erlang/OTP runtime (`erlang/` - kernel/stdlib/sasl/crypto/asn1/public_key/ssl, trimmed - see §2d) | 37 MB |
-  | Vendored glibc closure (libc/libm/libgcc_s/libstdc++/libz/ld-linux) | 5.3 MB |
-  | control-plane's real `erlang-shipment` release (its own + 23 transitive deps' compiled `.beam`) | 13 MB |
+  | Vendored glibc closure (libc/libm/libgcc_s/libstdc++/libz/ld-linux, 6 files) | 5.3 MB |
   | BusyBox (production exposure: `sh` + `dirname`) | 2.3 MB |
   | init | 0.4 MB |
-  | **Staged content total** | **~58 MB** |
-  | **rootfs.ext4** (staged content + 25% + ext4 metadata floor) | **75 MB** |
+  | control-plane's real, clean `erlang-shipment` release (its own + 19 real Hex dependencies' compiled `.beam` - `argv`, `backoff`, `gleam_stdlib`, `envoy`, `gleam_crypto`, `gleam_erlang`, `gleam_otp`, `gleam_time`, `exception`, `opentelemetry_api`, `pg_types`, `pgo`, `pog`, `filepath`, `simplifile`, `splitter`, `tom`, `cigogne`, `youid`) | well under 1 MB |
+  | **Staged content total** (CI's own reported figure) | **44 MB** |
+  | **rootfs.ext4** (staged content + 25% + ext4 metadata floor) | **63 MB** |
 
   The floor here - kernel+stdlib+crypto+erts alone, the minimum for
   *any* release that needs crypto (gleam_crypto, a real control-plane
   dependency, does) - is already ~28MB before ssl/public_key/asn1/sasl
   or the glibc closure are even counted. `--disable-jit` was measured
   as a possible further cut (`beam.smp` 10.6MB -> 8.5MB, stripped) but
-  rejected: only ~2MB saved against the ~25MB gap that needed closing,
+  rejected: only ~2MB saved against the ~13MB gap that needed closing,
   not worth trading away JIT performance for. 100MB is chosen with real
-  headroom above the measured 75MB - not a number picked to just barely
+  headroom above the measured 63MB - not a number picked to just barely
   pass today's build - to cover a bigger customer release than
-  control-plane's own comparatively small 13MB one.
+  control-plane's own comparatively tiny one.
 - **<300ms boot**: `verify/boot-time-test.sh` measures wall-clock from
   the `InstanceStart` API call to init's own first console log line,
   over 5 runs (plus a discarded warm-up), asserting the *median*. This
@@ -585,7 +592,7 @@ runs - `sh /release/entrypoint.sh run` with
 `PATH=/bin:/sbin:/erlang/bin` - inside a `chroot` of that extracted
 tree. Confirmed via `/proc/<pid>/cmdline` on the resulting process:
 `erts-17.0.6/bin/beam.smp` actually started, with the real, full `-pa`
-path listing all 23 of control-plane's compiled dependencies
+path listing every one of control-plane's compiled dependencies
 (`gleam_crypto`, `pog`, `pgo`, etc.) plus `gooey` itself, evaluating
 `gooey@@main:run(gooey)` - and stayed running (not crash-looping) with
 no database reachable inside the chroot, consistent with the release
