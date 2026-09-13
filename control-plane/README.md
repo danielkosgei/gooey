@@ -19,6 +19,12 @@ Gooey.
   standard (cold) deploy flow: artifact retrieval, scheduler-driven node
   selection, node-agent provisioning, health-check gating, and cutover
   (implemented; see below).
+- `src/control_plane/hotupgrade.gleam` + `src/control_plane/hotupgrade/` —
+  release-to-release code diffing for hot upgrades: `.appup`/`relup`
+  generation and a report naming anything that can't be safely hot-
+  upgraded (implemented; see below). Not yet wired into a deploy flow -
+  that's the separate "hot code upgrade deploy strategy" task, which
+  consumes this module's output.
 - `src/control_plane/build.gleam` — placeholder actor giving the
   supervision tree a home for build orchestration once a caller for it
   exists (see below).
@@ -74,6 +80,11 @@ supervision tree a stable shape before real behaviour lands.
   Erlang, despite the task brief's own assumption), the per-release rootfs
   image build, health-check gating's real limits, and cutover/rollback
   semantics.
+- [`docs/hot-upgrade-diffing.md`](docs/hot-upgrade-diffing.md) — release-to-
+  release code diffing: the classification rules behind `.appup`/`relup`
+  generation, the two real `systools`/`gleam export erlang-shipment` gaps
+  found empirically (no `.rel` file, `.appup` must exist before `relup`
+  generation), and why fixtures use plain Erlang instead of Gleam.
 
 ## Persistence layer
 
@@ -247,6 +258,32 @@ docker run -d --name node-agent-test --cap-add=NET_ADMIN --device=/dev/net/tun \
 export NODE_AGENT_TEST_HOST=127.0.0.1
 export NODE_AGENT_TEST_PORT=17777
 
+gleam test
+```
+
+## Hot-upgrade code diffing
+
+Compares two `gleam export erlang-shipment` builds and generates the
+`.appup`/`relup` OTP's hot-upgrade mechanism needs, or refuses to (with a
+report naming exactly why) when a change can't be safely hot-upgraded at
+all. See [`docs/hot-upgrade-diffing.md`](docs/hot-upgrade-diffing.md) for
+the classification rules and the real `systools`/`beam_lib` behavior this
+was built against.
+
+- `src/control_plane/hotupgrade.gleam` — the orchestration (`diff_releases`).
+- `src/control_plane/hotupgrade/module_diff.gleam` — the classification
+  logic (pure, no I/O).
+- `src/control_plane/hotupgrade/beam_analysis.gleam` +
+  `control_plane_hotupgrade_beam_ffi.erl` — typed `.app`/`.beam` reads.
+- `src/control_plane/hotupgrade/appup.gleam` / `rel_file.gleam` /
+  `relup.gleam` — `.appup` generation, `.rel` synthesis, and the
+  `systools:make_relup/4` wrapper.
+
+Needs no external services - `test/control_plane/hotupgrade_test.gleam`'s
+fixtures compile plain Erlang source with the real `erlc` into real
+shipment-shaped directories at test time:
+
+```sh
 gleam test
 ```
 
