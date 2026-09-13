@@ -87,6 +87,76 @@ build attempt (the release row's own id), not by content, since two different
 attempts' logs are never the same thing even if they happen to contain
 identical text.
 
+## Dependency caching
+
+`hex_cache.cached_sandbox_run` sits in front of `sandbox.run`, transparent to
+everything downstream (`build/orchestrate.gleam` calls it in exactly the spot
+it used to call `sandbox.run` directly, and gets back the identical result
+type). Two layers, deliberately keyed differently:
+
+- **sources** (`build/packages/`, the fetched Hex package sources) - keyed by
+  the project's `gleam.toml` + `manifest.toml` (when present) alone, *not*
+  the toolchain - source code doesn't change when the compiler does. A hit
+  here lets `gleam deps download` skip re-fetching from Hex.
+- **artifacts** (the final `build/erlang-shipment/` output) - keyed
+  additionally by the sandbox image's real identity (`sandbox.image_id`,
+  `docker image inspect`'s own content digest - not `sandbox_image`, which is
+  just a mutable local tag, see that constant's own doc comment). A hit here
+  skips `sandbox.run` **entirely**, restoring the previously-produced
+  shipment directly rather than asking the sandboxed `gleam export` to
+  notice a warm cache and skip work itself.
+
+That second point is deliberate, not incidental, and traces to a real
+finding: copying `build/packages` + `build/prod` (gleam's own dependency-
+source and compiled-artifact directories) into a fresh checkout and re-
+running `gleam export erlang-shipment` there still triggered a **full
+recompile** - even after explicitly `touch`-ing the restored files newer
+than the freshly-extracted source, which should rule out a naive mtime-
+staleness check. Gleam's own incremental-compilation cache
+(`_gleam_artefacts/*.cache_meta`) is an undocumented binary format; rather
+than reverse-engineer what it actually keys on, this cache bypasses gleam's
+compiler altogether on a full hit and serves the prior output directly -
+simpler, and doesn't depend on gleam's own caching internals staying the
+same across versions. (The **sources** layer's "skip re-fetching" behavior
+*was* confirmed to work via simple directory restoration - `gleam deps
+download`'s own log correctly drops the "Downloading packages" line when
+`build/packages` is already populated - so only the artifacts layer needed
+this workaround.)
+
+Storage is local disk (`GOOEY_BUILD_CACHE_DIR`, default
+`~/.cache/gooey/build-cache`) - deliberately not the S3-compatible store
+`artifact_storage.gleam` uses for finished releases, since this cache is
+read on every build rather than once per deploy, and a network round trip
+per check would eat into the speedup it's meant to provide. This is a real,
+explicit v1 scope limit: a build landing on a different host than its
+predecessor gets no benefit here. Writes are atomic (temp directory, then
+`simplifile.rename` - POSIX `rename(2)`, atomic on the same filesystem), so
+a killed write is never visible as a partial entry, and two builds racing
+for the same key just have the second overwrite the first - wasted work,
+not corruption, since both would produce the same deterministic output for
+that key. See `hex_cache.gleam`'s own module doc for the full reasoning,
+including why a failed `sandbox.image_id()` lookup disables the artifacts
+layer entirely rather than risk serving a build against an unverifiable
+toolchain.
+
+**Verified against the real pipeline, not asserted by inspection**
+(`test/control_plane/build/hex_cache_sandbox_test.gleam`): a cold build, a
+warm rebuild of the same unchanged project (fresh checkout, same cache -
+matching what a real rebuild looks like), and a rebuild after changing
+`gleam.toml`. All three of this task's own explicit bars are checked
+directly: the warm build must be at least 50% faster than the cold one
+(measured via `gleam/time/timestamp`, not estimated), its output must be
+byte-identical to the cold build's (per-file sha256, not just "it ran"), and
+the changed-`gleam.toml` rebuild must **not** hit the now-stale cache entry.
+In practice a full artifacts-layer hit is far more than 50% faster, since it
+skips the entire Docker container lifecycle, not just compilation.
+
+**Not implemented (explicit v1 scope, not an oversight)**: cache eviction/GC
+(the cache grows unbounded - a follow-up should add LRU-by-size or
+LRU-by-age cleanup) and cross-node sharing (see "storage is local disk"
+above - a shared/synced cache across control-plane hosts is future work, not
+this task's).
+
 ## Where things live
 
 - `build/shell.gleam` + `control_plane_build_shell_ffi.erl` - thin wrapper
@@ -95,6 +165,8 @@ identical text.
   content), with a real, enforced timeout. Used for `docker` and `mc`
   invocations; not aware of what it's running.
 - `build/sandbox.gleam` - runs the Docker sandbox (see "Sandbox hardening").
+- `build/hex_cache.gleam` - the dependency/artifact cache in front of it
+  (see "Dependency caching").
 - `build/artifact_storage.gleam` - S3-compatible object storage via the `mc`
   CLI (works against Garage, MinIO, or real S3 - anything `mc alias set`
   accepts) rather than a hand-rolled SigV4 client. `config_from_env` reads
@@ -157,10 +229,6 @@ round-trip, not one long-lived transaction.
 
 ## Known gaps, left as explicit follow-ups (not solved here)
 
-- **Hex dependency caching.** Not built - every build re-fetches deps from
-  Hex. `sandbox.run`'s single `docker run` invocation is the seam a cache
-  mount (`-v hex-cache:/tmp/.cache/hex`, keyed appropriately) would slot into
-  later without restructuring the pipeline.
 - **Compile-error parsing.** Deliberately not attempted - a `Failed` build's
   log is uploaded and retrievable via `build_log_ref` as raw text, exactly as
   `gleam export` produced it. Turning that into structured, actionable error

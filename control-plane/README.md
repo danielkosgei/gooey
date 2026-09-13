@@ -151,6 +151,11 @@ verification.
 - `src/control_plane/build/orchestrate.gleam` — the pipeline itself.
 - `src/control_plane/build/sandbox.gleam` — the hardened Docker sandbox
   that actually runs the build.
+- `src/control_plane/build/hex_cache.gleam` — content-addressed cache in
+  front of the sandbox: a rebuild with unchanged dependencies skips the
+  sandboxed build entirely rather than re-fetching/recompiling. See
+  `docs/build-orchestration.md`'s "Dependency caching" section for the
+  design and the real measured speedup.
 - `src/control_plane/build/artifact_storage.gleam` — S3-compatible object
   storage (works against Garage, MinIO, or real S3) via the `mc` CLI.
 - `src/control_plane/build/shell.gleam` +

@@ -10,6 +10,7 @@
 //// nothing to do with Gooey's own CI/CD, a separate concern.
 
 import control_plane/build/artifact_storage.{type StorageConfig}
+import control_plane/build/hex_cache
 import control_plane/build/manifest.{type Manifest}
 import control_plane/build/project.{type ProjectDescriptor}
 import control_plane/build/sandbox
@@ -81,7 +82,14 @@ pub fn build_and_publish(
   let assert Ok(release) =
     releases.update_status(db, release.id, releases.Building)
 
-  case sandbox.run(descriptor.root_dir, default_build_timeout_ms) {
+  let cache_root = hex_cache.cache_root_from_env()
+  case
+    hex_cache.cached_sandbox_run(
+      project_dir: descriptor.root_dir,
+      cache_root: cache_root,
+      timeout_ms: default_build_timeout_ms,
+    )
+  {
     Error(sandbox_error) -> {
       let log = sandbox_log(sandbox_error)
       use log_ref <- try_upload_log(storage, release, log)
