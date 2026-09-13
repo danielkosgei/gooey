@@ -1,0 +1,23 @@
+# Local-dev config for a single-node Garage cluster (S3-compatible
+# object storage for build artifacts/logs - see
+# build/artifact_storage.gleam). Not for production use - `rpc_secret`
+# and the admin token below are throwaway dev values, same spirit as
+# docker-compose.yml's `POSTGRES_PASSWORD: gooey`.
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "sqlite"
+
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+rpc_secret = "69bd82d6370cd02508a827826c3f435c7c1839eeadab31f8072b008f10c9ecef"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.garage.localhost"
+
+[admin]
+api_bind_addr = "[::]:3903"
+admin_token = "ca9204b2e0844dede0b3451c054dcced"

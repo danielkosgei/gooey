@@ -17,10 +17,11 @@ Gooey.
   supervision tree a home for build orchestration once a caller for it
   exists (see below).
 - `src/control_plane/build/` — Gleam project ingestion, safe tar
-  extraction, and `gleam.toml` parsing/validation (implemented; see
-  below). Not yet wired into `build.gleam`'s actor - nothing calls it
-  yet (no transport delivers a pushed project, no orchestration task
-  consumes its output).
+  extraction, `gleam.toml` parsing/validation, and erlang-shipment build
+  orchestration (implemented; see below). Not yet wired into
+  `build.gleam`'s actor - nothing calls it yet (no transport delivers a
+  pushed project or triggers a build; that's the control-plane API
+  task, still a placeholder).
 - `src/control_plane/api.gleam` — control-plane API surface (placeholder).
 - `src/control_plane/persistence/` — Postgres-backed data-access layer
   (implemented; see below).
@@ -51,6 +52,12 @@ supervision tree a stable shape before real behaviour lands.
   ingestion: the input-contract decision (plain tar, not gzip), the
   zip-slip/symlink/resource-limit guards and why each is safe to test the
   way it's tested, and the `gleam.toml`-vs-`manifest.toml` scope boundary.
+- [`docs/build-orchestration.md`](docs/build-orchestration.md) — turning
+  an ingested project into a versioned, storable erlang-shipment
+  artifact: the sandboxed build, the hardening choices behind its
+  `docker run` invocation (and the real failures each one traces to),
+  artifact naming, and the real end-to-end verification that runs it in
+  a clean Erlang-only container.
 
 ## Persistence layer
 
@@ -131,6 +138,42 @@ flagged rather than guessed.
 - `src/control_plane/build/project.gleam` — structural validation of an
   already-extracted directory (`src/` exists, entrypoint module matches
   the project name) into a typed `ProjectDescriptor`.
+
+## Build orchestration
+
+Running `gleam export erlang-shipment` for an ingested project inside an
+isolated Docker sandbox, packaging the output, and publishing it to object
+storage as a versioned `Release`. See
+[`docs/build-orchestration.md`](docs/build-orchestration.md) for the full
+pipeline, the sandbox hardening choices, and the real end-to-end
+verification.
+
+- `src/control_plane/build/orchestrate.gleam` — the pipeline itself.
+- `src/control_plane/build/sandbox.gleam` — the hardened Docker sandbox
+  that actually runs the build.
+- `src/control_plane/build/artifact_storage.gleam` — S3-compatible object
+  storage (works against Garage, MinIO, or real S3) via the `mc` CLI.
+- `src/control_plane/build/shell.gleam` +
+  `control_plane_build_shell_ffi.erl` — thin typed wrapper around
+  spawning an external process, with a real, enforced timeout.
+- `build-sandbox/Dockerfile` — the sandbox's own image (pinned by
+  digest).
+- `build-sandbox/fixtures/sample_multi_module_app/` — a real,
+  multi-module sample app (with a real Hex dependency) used by
+  `test/control_plane/build/orchestrate_test.gleam`'s end-to-end test.
+
+### Local setup
+
+Needs Docker in addition to Postgres (see above):
+
+```sh
+docker compose up -d postgres garage
+./scripts/init-garage.sh                                       # one-time
+export $(cat .garage-credentials | grep -v '^#' | xargs)
+docker build -t gooey-build-sandbox:latest -f build-sandbox/Dockerfile build-sandbox/
+export DATABASE_URL=postgres://gooey:gooey@localhost:5433/gooey
+gleam test
+```
 
 ## Development
 

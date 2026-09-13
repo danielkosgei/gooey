@@ -56,5 +56,33 @@ jobs:
       # The clustering tests start real distributed Erlang (net_kernel:start),
       # which requires epmd - the runner doesn't have it running by default.
       - run: epmd -daemon
+
+      # build/orchestrate_test.gleam runs the real pipeline end to end -
+      # a real Docker sandbox, a real Garage instance, a real erlang:29-slim
+      # container to prove the artifact actually boots - see that test's own
+      # module doc for why this isn't mocked. Setup below mirrors local dev
+      # (docker-compose.yml, garage.toml, scripts/init-garage.sh) exactly,
+      # rather than duplicating that config for CI specifically.
+      - name: Start garage
+        run: docker compose up -d garage
+      - name: Bootstrap garage and export its credentials
+        run: |
+          ./scripts/init-garage.sh
+          grep -v '^#' .garage-credentials >> "$GITHUB_ENV"
+      - name: Build the build-sandbox image
+        run: docker build -t gooey-build-sandbox:latest -f build-sandbox/Dockerfile build-sandbox/
+      # `mc`'s own binary downloads (dl.min.io) now require an account -
+      # extracting it from quay.io/minio/mc (still openly pullable) is this
+      # repo's workaround, found via a real 410 Gone from dl.min.io, not
+      # guessed. See artifact_storage.gleam's module doc for why `mc` is
+      # used at all instead of a hand-rolled S3 client.
+      - name: Install mc
+        run: |
+          docker create --name mc-extract quay.io/minio/mc:latest
+          docker cp mc-extract:/usr/bin/mc /usr/local/bin/mc
+          docker rm mc-extract
+          chmod +x /usr/local/bin/mc
+          mc --version
+
       - run: gleam test
       - run: gleam format --check src test

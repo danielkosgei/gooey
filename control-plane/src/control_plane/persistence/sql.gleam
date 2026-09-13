@@ -10,6 +10,87 @@ import gleam/time/timestamp.{type Timestamp}
 import pog
 import youid/uuid.{type Uuid}
 
+/// A row you get from running the `complete_release_build` query
+/// defined in `./src/control_plane/persistence/sql/complete_release_build.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CompleteReleaseBuildRow {
+  CompleteReleaseBuildRow(
+    id: Uuid,
+    app_id: Uuid,
+    version: Int,
+    artifact_ref: String,
+    strategy: ReleaseStrategy,
+    status: ReleaseStatus,
+    previous_release_id: Option(Uuid),
+    created_by: Uuid,
+    created_at: Timestamp,
+    build_log_ref: Option(String),
+  )
+}
+
+/// Record the outcome of a build for a release created with a
+/// placeholder artifact_ref (see releases.gleam's create_pending):
+/// the real, content-hash-derived artifact_ref on success, or a
+/// storage location for the compile logs either way, plus the final
+/// status (built/failed).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn complete_release_build(
+  db: pog.Connection,
+  id: Uuid,
+  arg_2: String,
+  arg_3: ReleaseStatus,
+  build_log_ref: String,
+) -> Result(pog.Returned(CompleteReleaseBuildRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use app_id <- decode.field(1, uuid_decoder())
+    use version <- decode.field(2, decode.int)
+    use artifact_ref <- decode.field(3, decode.string)
+    use strategy <- decode.field(4, release_strategy_decoder())
+    use status <- decode.field(5, release_status_decoder())
+    use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
+    use created_by <- decode.field(7, uuid_decoder())
+    use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
+    decode.success(CompleteReleaseBuildRow(
+      id:,
+      app_id:,
+      version:,
+      artifact_ref:,
+      strategy:,
+      status:,
+      previous_release_id:,
+      created_by:,
+      created_at:,
+      build_log_ref:,
+    ))
+  }
+
+  "-- Record the outcome of a build for a release created with a
+-- placeholder artifact_ref (see releases.gleam's create_pending):
+-- the real, content-hash-derived artifact_ref on success, or a
+-- storage location for the compile logs either way, plus the final
+-- status (built/failed).
+update releases
+set artifact_ref = $2, status = $3, build_log_ref = $4
+where id = $1
+returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(id)))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(release_status_encoder(arg_3))
+  |> pog.parameter(pog.text(build_log_ref))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_application` query
 /// defined in `./src/control_plane/persistence/sql/create_application.sql`.
 ///
@@ -93,6 +174,7 @@ pub type CreateFirstReleaseRow {
     previous_release_id: Option(Uuid),
     created_by: Uuid,
     created_at: Timestamp,
+    build_log_ref: Option(String),
   )
 }
 
@@ -122,6 +204,7 @@ pub fn create_first_release(
     use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
     use created_by <- decode.field(7, uuid_decoder())
     use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
     decode.success(CreateFirstReleaseRow(
       id:,
       app_id:,
@@ -132,6 +215,7 @@ pub fn create_first_release(
       previous_release_id:,
       created_by:,
       created_at:,
+      build_log_ref:,
     ))
   }
 
@@ -141,7 +225,7 @@ pub fn create_first_release(
 -- plain query parameter - see squirrel's README FAQ on nullable params.
 insert into releases (app_id, version, artifact_ref, strategy, created_by)
 values ($1, $2, $3, $4, $5)
-returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at;
+returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
@@ -417,6 +501,7 @@ pub type CreateReleaseRow {
     previous_release_id: Option(Uuid),
     created_by: Uuid,
     created_at: Timestamp,
+    build_log_ref: Option(String),
   )
 }
 
@@ -445,6 +530,7 @@ pub fn create_release(
     use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
     use created_by <- decode.field(7, uuid_decoder())
     use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
     decode.success(CreateReleaseRow(
       id:,
       app_id:,
@@ -455,6 +541,7 @@ pub fn create_release(
       previous_release_id:,
       created_by:,
       created_at:,
+      build_log_ref:,
     ))
   }
 
@@ -462,7 +549,7 @@ pub fn create_release(
 -- create_first_release.sql for why this is a separate query.
 insert into releases (app_id, version, artifact_ref, strategy, previous_release_id, created_by)
 values ($1, $2, $3, $4, $5, $6)
-returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at;
+returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
@@ -757,6 +844,7 @@ pub type GetReleaseByIdRow {
     previous_release_id: Option(Uuid),
     created_by: Uuid,
     created_at: Timestamp,
+    build_log_ref: Option(String),
   )
 }
 
@@ -779,6 +867,7 @@ pub fn get_release_by_id(
     use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
     use created_by <- decode.field(7, uuid_decoder())
     use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
     decode.success(GetReleaseByIdRow(
       id:,
       app_id:,
@@ -789,11 +878,12 @@ pub fn get_release_by_id(
       previous_release_id:,
       created_by:,
       created_at:,
+      build_log_ref:,
     ))
   }
 
   "-- Fetch a single release by id.
-select id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at
+select id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref
 from releases
 where id = $1;
 "
@@ -1083,6 +1173,7 @@ pub type ListReleasesForApplicationRow {
     previous_release_id: Option(Uuid),
     created_by: Uuid,
     created_at: Timestamp,
+    build_log_ref: Option(String),
   )
 }
 
@@ -1106,6 +1197,7 @@ pub fn list_releases_for_application(
     use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
     use created_by <- decode.field(7, uuid_decoder())
     use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
     decode.success(ListReleasesForApplicationRow(
       id:,
       app_id:,
@@ -1116,12 +1208,13 @@ pub fn list_releases_for_application(
       previous_release_id:,
       created_by:,
       created_at:,
+      build_log_ref:,
     ))
   }
 
   "-- List all releases for an application, newest version first - this is
 -- the chain that rollback/diffing walk (see docs/data-model.md §1b).
-select id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at
+select id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref
 from releases
 where app_id = $1
 order by version desc;
@@ -1331,6 +1424,7 @@ pub type UpdateReleaseStatusRow {
     previous_release_id: Option(Uuid),
     created_by: Uuid,
     created_at: Timestamp,
+    build_log_ref: Option(String),
   )
 }
 
@@ -1356,6 +1450,7 @@ pub fn update_release_status(
     use previous_release_id <- decode.field(6, decode.optional(uuid_decoder()))
     use created_by <- decode.field(7, uuid_decoder())
     use created_at <- decode.field(8, pog.timestamp_decoder())
+    use build_log_ref <- decode.field(9, decode.optional(decode.string))
     decode.success(UpdateReleaseStatusRow(
       id:,
       app_id:,
@@ -1366,6 +1461,7 @@ pub fn update_release_status(
       previous_release_id:,
       created_by:,
       created_at:,
+      build_log_ref:,
     ))
   }
 
@@ -1375,7 +1471,7 @@ pub fn update_release_status(
 update releases
 set status = $2
 where id = $1
-returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at;
+returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(id)))
