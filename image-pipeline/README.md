@@ -1,18 +1,23 @@
 # image-pipeline
 
-Builds the minimal Linux kernel + rootfs image pair that node-agent boots
+Builds the minimal Linux kernel + two ext4 images that node-agent boots
 every Firecracker microVM from: just enough Linux to run an
-`erlang-shipment` release, nothing else. See
-[`docs/design.md`](docs/design.md) for the interface contract with
-node-agent (confirmed against its actual merged code, not guessed), what
-each design decision trades off, and what could/couldn't be verified
-without Docker or `/dev/kvm` in this development environment.
+`erlang-shipment` release, nothing else. Two images, not one — a
+per-deployment `rootfs.ext4` (init + busybox + one app's release) and a
+shared `erts-drive.ext4` (the Erlang/OTP runtime, the same bytes for
+every deployed app — see [`docs/design.md`](docs/design.md) §2e for why
+they're split apart and what it saves. See that doc generally for the
+interface contract with node-agent (confirmed against its actual merged
+code, not guessed), what each design decision trades off, and what
+could/couldn't be verified without Docker or `/dev/kvm` in this
+development environment.
 
 ## Layout
 
 - `init/` — PID 1 for the guest (Rust, static musl binary): mounts
-  `/proc`/`/sys`/`/dev`, attaches the console, execs the release's own
-  `entrypoint.sh`, reaps it, powers the VM off when it exits.
+  `/proc`/`/sys`/`/dev`, mounts the shared erts drive at `/erlang`,
+  attaches the console, execs the release's own `entrypoint.sh`, reaps
+  it, powers the VM off when it exits.
 - `kernel/` — reproducible `vmlinux` build: pinned kernel source,
   Firecracker's own reference guest config for it.
 - `busybox/` — reproducible single static BusyBox binary (`/bin/sh` for
@@ -24,20 +29,29 @@ without Docker or `/dev/kvm` in this development environment.
   for why this exists (`gleam export erlang-shipment` ships no runtime
   at all) and why it's dynamically linked against glibc rather than
   static like the rest of this rootfs.
-- `rootfs/` — stages init + busybox + the erlang runtime + an
-  `erlang-shipment` directory and formats the result as an ext4 image
-  (`mkfs.ext4 -d`, no loopback mount or root privileges needed).
-- `verify/` — `check-image-size.sh` (always runs, asserts <50MB) and
-  `boot-time-test.sh` (needs `/dev/kvm`, asserts <300ms median boot).
+- `rootfs/` — two build scripts, sharing `lib-mkfs.sh`'s ext4-assembly
+  tail end (`mkfs.ext4 -d`, no loopback mount or root privileges
+  needed):
+  - `build-rootfs.sh` stages init + busybox + an `erlang-shipment`
+    release + the erlang runtime's vendored glibc closure (see
+    `docs/design.md` §2e for why that closure specifically has to stay
+    here rather than move to the shared drive) into `rootfs.ext4`.
+  - `build-erts-drive.sh` stages the erlang runtime tree alone into
+    `erts-drive.ext4` — attached to every VM as a second, shared,
+    read-only block device rather than duplicated into every
+    deployment's own `rootfs.ext4`.
+- `verify/` — `check-image-size.sh` (always runs, its own budget per
+  image — see its own comment) and `boot-time-test.sh` (needs
+  `/dev/kvm`, asserts <300ms median boot).
 
 ## Building
 
 Needs Docker (for the pinned `init`/`kernel`/`busybox`/`erlang` builds)
-and, on Linux, `e2fsprogs` for the rootfs assembly step.
+and, on Linux, `e2fsprogs` for the rootfs/erts-drive assembly steps.
 
 ```sh
 cd image-pipeline
-make init kernel busybox erlang
+make init kernel busybox erts-drive
 
 # RELEASE_DIR is any `gleam export erlang-shipment` output directory
 # (or the erlang.mk/rebar3/mix release equivalent) — a plain directory
@@ -46,7 +60,7 @@ make init kernel busybox erlang
 #   (cd ../control-plane && gleam export erlang-shipment)
 RELEASE_DIR=../control-plane/build/erlang-shipment make rootfs
 
-make verify-size    # always runs
+make verify-size    # always runs, checks both rootfs.ext4 and erts-drive.ext4
 make verify-boot    # needs /dev/kvm — skips cleanly if unavailable
 ```
 
@@ -56,10 +70,10 @@ production, see `docs/design.md` §2b.
 
 Output artifacts land in `out/`: `vmlinux`, `busybox`, `init`, `erlang/`
 (the runtime tree) plus `erlang-libs/` (its vendored shared-library
-closure), `rootfs.ext4` (and `rootfs-debug.ext4`), each top-level file
-with a `.sha256` next to it — the same checksums node-agent's
-`image_cache` expects when fetching them
-(`kernel_sha256`/`rootfs_sha256` in its `VmConfig`, see
+closure), `rootfs.ext4` and `erts-drive.ext4` (plus `rootfs-debug.ext4`),
+each top-level file with a `.sha256` next to it — the same checksums
+node-agent's `image_cache` expects when fetching them
+(`kernel_sha256`/`rootfs_sha256`/`erts_sha256` in its `VmConfig`, see
 `node-agent/src/image_cache.rs`).
 
 ## CI
@@ -68,5 +82,5 @@ with a `.sha256` next to it — the same checksums node-agent's
 builds the whole pipeline (including a real `erlang-shipment` export
 from `control-plane/`, using the same pinned OTP/gleam versions
 `control-plane.yml` uses) and runs both verification checks on every
-push — the size check unconditionally, the boot-time check wherever the
-runner has `/dev/kvm`.
+push — the size checks unconditionally, the boot-time check wherever
+the runner has `/dev/kvm`.

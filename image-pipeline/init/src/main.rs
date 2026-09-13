@@ -41,11 +41,26 @@ use std::process::Command;
 /// Where rootfs/build-rootfs.sh stages the erlang-shipment tree.
 const RELEASE_ENTRYPOINT: &str = "/release/entrypoint.sh";
 
-/// Where rootfs/build-rootfs.sh stages the Erlang/OTP runtime
-/// (erlang/build.sh's own --prefix=/erlang) - entrypoint.sh's own `exec
-/// erl ...` (see erlang/Dockerfile) relies on finding it via PATH, same
-/// as its `dirname` call relies on BusyBox already being there.
+/// Where the shared Erlang/OTP runtime drive gets mounted - the mount
+/// point `rootfs/build-rootfs.sh` stages, and the `--prefix=/erlang`
+/// baked into `erlang/build.sh`'s own build (its `erl`/`erlc`/... wrapper
+/// scripts have this exact absolute path compiled in - see
+/// erlang/Dockerfile).
+const ERLANG_MOUNT_POINT: &str = "/erlang";
+
+/// entrypoint.sh's own `exec erl ...` relies on finding it via PATH,
+/// same as its `dirname` call relies on BusyBox already being there.
 const ERLANG_BIN_DIR: &str = "/erlang/bin";
+
+/// Firecracker attaches drives in the order `node-agent`'s own
+/// `configure_and_start` registers them with its API (see
+/// node-agent/src/vm_manager.rs) - the root drive first, the shared
+/// runtime drive second - and the kernel enumerates virtio-blk devices
+/// in that same registration order, making this deterministically
+/// `vdb` rather than something this component has to discover at
+/// runtime. `node-agent`'s own `configure_and_start` is what actually
+/// guarantees the ordering; this constant just has to agree with it.
+const ERLANG_DRIVE_DEVICE: &str = "/dev/vdb";
 
 /// Matches node-agent's boot_args (`console=ttyS0 ...` - see
 /// node-agent/src/vm_manager.rs's `configure_and_start`). Not read from
@@ -57,6 +72,7 @@ const CONSOLE_DEVICE: &str = "/dev/ttyS0";
 
 fn main() {
     mount_pseudo_filesystems();
+    mount_erlang_drive();
     attach_console();
 
     log("booting release");
@@ -118,6 +134,33 @@ fn mount_pseudo_filesystems() {
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {}
         Err(e) => fatal(&format!("mount /dev (devtmpfs) failed: {e}")),
+    }
+}
+
+/// Mounts the shared Erlang/OTP runtime drive (see rootfs/build-rootfs.sh's
+/// `/erlang` mount point and build-erts-drive.sh's own image) read-only
+/// - it's the same drive shared, unmodified, across every VM on a node,
+/// matching `is_read_only: true` on the Firecracker side (see
+/// node-agent/src/vm_manager.rs).
+///
+/// Deliberately *not* fatal on failure, unlike /proc and /sys above:
+/// a missing/failed-to-mount runtime drive means entrypoint.sh's own
+/// `exec erl` will fail with a plain "not found" once it actually runs
+/// - a real, debuggable outcome via the release's own exit status (see
+/// `report_exit`), consistent with this component's existing philosophy
+/// of always reaching `power_off` and letting the release's own outcome
+/// carry the diagnosis (see docs/design.md's "no auto-fallback-to-shell"
+/// note) rather than init itself refusing to boot further. This also
+/// keeps `verify/boot-time-test.sh`'s single-drive synthetic boots
+/// (deliberately not exercising the full release path - see
+/// docs/design.md §4) working unchanged: they have no second drive to
+/// mount at all, and were never meant to.
+fn mount_erlang_drive() {
+    match mount(ERLANG_DRIVE_DEVICE, ERLANG_MOUNT_POINT, "ext4", libc::MS_RDONLY) {
+        Ok(()) => {}
+        Err(e) => log(&format!(
+            "mount {ERLANG_DRIVE_DEVICE} on {ERLANG_MOUNT_POINT} failed (non-fatal, release will fail to find erl): {e}"
+        )),
     }
 }
 

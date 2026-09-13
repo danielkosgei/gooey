@@ -66,6 +66,14 @@ jobs:
         run: ./erlang/build.sh
         working-directory: image-pipeline
 
+      # A separate image from rootfs.ext4 - see rootfs/build-erts-drive.sh's
+      # own comment for why (the shared runtime, attached as a second
+      # drive every VM on a node reuses, rather than duplicated into
+      # every deployment's own rootfs.ext4).
+      - name: Build erts drive
+        run: ./rootfs/build-erts-drive.sh
+        working-directory: image-pipeline
+
       - name: Build kernel
         run: ./kernel/build.sh
         working-directory: image-pipeline
@@ -75,8 +83,12 @@ jobs:
           RELEASE_DIR="$GITHUB_WORKSPACE/control-plane/build/erlang-shipment" ./rootfs/build-rootfs.sh
         working-directory: image-pipeline
 
-      - name: Verify image size (<50MB, always runs)
-        run: ./verify/check-image-size.sh
+      - name: Verify rootfs image size (<50MB, always runs)
+        run: ./verify/check-image-size.sh out/rootfs.ext4
+        working-directory: image-pipeline
+
+      - name: Verify erts-drive image size (<80MB, always runs)
+        run: ./verify/check-image-size.sh out/erts-drive.ext4
         working-directory: image-pipeline
 
       - name: Verify boot time (<300ms median, needs /dev/kvm)
@@ -90,6 +102,7 @@ jobs:
           path: |
             image-pipeline/out/vmlinux
             image-pipeline/out/rootfs.ext4
+            image-pipeline/out/erts-drive.ext4
             image-pipeline/out/*.sha256
           retention-days: 7
 

@@ -42,6 +42,8 @@ struct StartVmRequest {
     kernel_sha256: String,
     rootfs_source: String,
     rootfs_sha256: String,
+    erts_source: String,
+    erts_sha256: String,
     vcpu_count: u32,
     mem_size_mib: u32,
 }
@@ -109,6 +111,8 @@ fn start_vm(body: &[u8], manager: &VmManager) -> (u16, Vec<u8>) {
         kernel_sha256: request.kernel_sha256,
         rootfs_source: request.rootfs_source,
         rootfs_sha256: request.rootfs_sha256,
+        erts_source: request.erts_source,
+        erts_sha256: request.erts_sha256,
         vcpu_count: request.vcpu_count,
         mem_size_mib: request.mem_size_mib,
     };
@@ -204,6 +208,8 @@ mod tests {
             "kernel_sha256": "x",
             "rootfs_source": "file:///dev/null",
             "rootfs_sha256": "x",
+            "erts_source": "file:///dev/null",
+            "erts_sha256": "x",
             "vcpu_count": 1,
             "mem_size_mib": 128
         }"#;
@@ -234,6 +240,8 @@ mod tests {
             "kernel_sha256": "x",
             "rootfs_source": "file:///dev/null",
             "rootfs_sha256": "x",
+            "erts_source": "file:///dev/null",
+            "erts_sha256": "x",
             "vcpu_count": 1,
             "mem_size_mib": 128
         }"#;

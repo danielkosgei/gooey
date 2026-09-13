@@ -69,7 +69,7 @@ vm_manager.rs     <- registry: start/stop/status, exit-event bookkeeping
   |                                                                  |
   FirecrackerLauncher (real)                          FakeLauncher (tests)
   |
-  |-- image_cache.rs   fetch/verify/cache kernel+rootfs by sha256
+  |-- image_cache.rs   fetch/verify/cache kernel+rootfs+erts by sha256
   |-- network.rs        create/delete tap device, VM addressing
   |-- process.rs         spawn firecracker, monitor for exit
   |-- firecracker.rs      the UDS API client (boot-source, drives, ...)
@@ -99,9 +99,15 @@ dependencies.
 
 ## 3. VM lifecycle, in order (`FirecrackerLauncher::launch`)
 
-1. `image_cache::ensure_cached` for the kernel and rootfs - fetch (if not
-   already cached) and verify the sha256, refusing to proceed on a
-   mismatch.
+1. `image_cache::ensure_cached` for the kernel, rootfs, and erts drive -
+   fetch (if not already cached) and verify the sha256, refusing to
+   proceed on a mismatch. The erts drive (the shared Erlang/OTP runtime
+   - see `image-pipeline/rootfs/build-erts-drive.sh`) has the same
+   source/checksum for every deployed app, so this step only ever
+   fetches it once per node - every later `start_vm` call for a
+   different app on the same node hits the cache (§image_cache.rs's own
+   sha256 content-addressing already gives this for free, no special
+   case needed).
 2. `network::create_tap` - create the VM's tap device, bring it up,
    assign its host-side address (§4).
 3. `process::spawn_and_monitor` - spawn `firecracker --api-sock <path>
@@ -111,8 +117,13 @@ dependencies.
    backoff (5ms up to 200ms) rather than a fixed sleep, since Firecracker
    can die between "process launched" and "socket bound" - exactly the
    race the task brief calls out.
-5. Configure: `set_boot_source`, `set_drive` (root, read-write), `
-   set_machine_config`, `set_network_interface`.
+5. Configure: `set_boot_source`, `set_drive` (root, read-write) *then*
+   `set_drive` (erts, read-only) - registered second, deliberately: the
+   kernel enumerates virtio-blk devices in Firecracker API registration
+   order, and `image-pipeline/init/src/main.rs` depends on the erts
+   drive landing at a fixed, predictable `/dev/vdb` rather than
+   discovering it at runtime - `set_machine_config`,
+   `set_network_interface`.
 6. `start_instance` (`InstanceStart`).
 
 Any failure at steps 1-6 unwinds what already succeeded (kills the

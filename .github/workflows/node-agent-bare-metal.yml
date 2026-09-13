@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       image_pipeline_run_id:
-        description: "image-pipeline workflow run ID to pull a real vmlinux/rootfs.ext4 from"
+        description: "image-pipeline workflow run ID to pull a real vmlinux/rootfs.ext4/erts-drive.ext4 from"
         required: true
         default: "34709741628"
 

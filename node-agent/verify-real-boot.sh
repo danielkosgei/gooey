@@ -2,8 +2,8 @@
 # Real, bare-metal end-to-end verification for this PR's two changes
 # (console capture and release-aware crash classification): runs the
 # actual compiled node-agent binary against a real firecracker+KVM boot,
-# using image-pipeline's already-proven-working kernel/rootfs, and
-# checks that:
+# using image-pipeline's already-proven-working kernel/rootfs/erts-drive
+# trio (see IMAGES_DIR), and checks that:
 #
 #   1. The guest's console output actually lands in a host-side log
 #      file (not discarded - the Stdio::null() -> Stdio::piped() fix).
@@ -36,6 +36,7 @@ fi
 [ -x "$NODE_AGENT_BIN" ] || { echo "node-agent binary not found/executable at $NODE_AGENT_BIN - run cargo build --release first" >&2; exit 1; }
 [ -f "$IMAGES_DIR/vmlinux" ] || { echo "no kernel at $IMAGES_DIR/vmlinux" >&2; exit 1; }
 [ -f "$IMAGES_DIR/rootfs.ext4" ] || { echo "no rootfs at $IMAGES_DIR/rootfs.ext4" >&2; exit 1; }
+[ -f "$IMAGES_DIR/erts-drive.ext4" ] || { echo "no erts drive at $IMAGES_DIR/erts-drive.ext4 - run image-pipeline/rootfs/build-erts-drive.sh first" >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl not found" >&2; exit 1; }
 
 RUNTIME_DIR="$(mktemp -d)"
@@ -50,6 +51,7 @@ trap cleanup EXIT
 
 KERNEL_SHA256="$(sha256sum "$IMAGES_DIR/vmlinux" | cut -d' ' -f1)"
 ROOTFS_SHA256="$(sha256sum "$IMAGES_DIR/rootfs.ext4" | cut -d' ' -f1)"
+ERTS_SHA256="$(sha256sum "$IMAGES_DIR/erts-drive.ext4" | cut -d' ' -f1)"
 
 export NODE_AGENT_NODE_ID="bare-metal-verify"
 export NODE_AGENT_RUNTIME_DIR="$RUNTIME_DIR"
@@ -72,7 +74,7 @@ until curl -s "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; do
 done
 
 VM_ID="verify-$$"
-BODY="{\"vm_id\":\"$VM_ID\",\"kernel_source\":\"file://$IMAGES_DIR/vmlinux\",\"kernel_sha256\":\"$KERNEL_SHA256\",\"rootfs_source\":\"file://$IMAGES_DIR/rootfs.ext4\",\"rootfs_sha256\":\"$ROOTFS_SHA256\",\"vcpu_count\":1,\"mem_size_mib\":128}"
+BODY="{\"vm_id\":\"$VM_ID\",\"kernel_source\":\"file://$IMAGES_DIR/vmlinux\",\"kernel_sha256\":\"$KERNEL_SHA256\",\"rootfs_source\":\"file://$IMAGES_DIR/rootfs.ext4\",\"rootfs_sha256\":\"$ROOTFS_SHA256\",\"erts_source\":\"file://$IMAGES_DIR/erts-drive.ext4\",\"erts_sha256\":\"$ERTS_SHA256\",\"vcpu_count\":1,\"mem_size_mib\":128}"
 
 echo "starting VM $VM_ID..."
 start_response="$RUNTIME_DIR/start-response.json"
