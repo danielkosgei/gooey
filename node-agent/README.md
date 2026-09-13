@@ -26,6 +26,10 @@ scheme), and the real verification that was run against a stand-in for
 - `src/api.rs` — this agent's own local HTTP API: the interface a future
   scheduler (or a human, during development) drives it through.
 - `src/config.rs` — environment-variable configuration.
+- `test-harness/` — builds and runs this agent's real binary against a
+  stand-in for Firecracker's own API (no `/dev/kvm` needed) - what
+  `control-plane`'s own cold-deploy-flow tests provision against; see
+  `../control-plane/docs/cold-deploy.md`.
 
 ## Running it
 
