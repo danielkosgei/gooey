@@ -167,9 +167,12 @@ round-trip, not one long-lived transaction.
   output is its own separate task.
 - **Missing BusyBox applets in the deploy-target rootfs** (found via a
   real bare-metal boot during a *different* task's verification, not this
-  one - flagged as its own follow-up, not fixed here): a real
-  `entrypoint.sh` needs more than a bare shell (`dirname`, at minimum),
-  and `image-pipeline/rootfs/build-rootfs.sh` currently only symlinks
-  `/bin/sh` into the production rootfs. Doesn't block this task (the
-  verification above runs a clean `erlang:29-slim` container, not that
-  rootfs), but matters for the eventual real deploy path.
+  one) - **fixed**: `image-pipeline/rootfs/build-rootfs.sh` now also
+  symlinks `/bin/dirname`, the one applet a real `entrypoint.sh` calls
+  beyond ash's own builtins - see `image-pipeline/docs/design.md` §5 for
+  the audit. That same fix pass also found the deploy-target rootfs has
+  no Erlang runtime bundled at all (`erl` itself isn't found, separate
+  from any BusyBox applet) - left as its own larger follow-up, tracked
+  in `image-pipeline/docs/design.md` §6, and still doesn't block this
+  task (the verification above runs a clean `erlang:29-slim` container,
+  not that rootfs).
