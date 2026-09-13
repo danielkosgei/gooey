@@ -250,6 +250,87 @@ output, not assumed. `inets` (HTTP client/server) and `mnesia`
 could need back - straightforward to re-add by removing their line from
 `erlang/Dockerfile`'s `rm -rf` list, not a structural limitation.
 
+### 2e. Splitting the runtime into its own shared drive
+
+§2d's own numbers expose a real problem with baking the Erlang/OTP
+runtime straight into every deployment's `rootfs.ext4` (what the first
+version of this component did): the runtime is the *same* ~40MB of
+bytes for every deployed app - same OTP build, same trimmed app set,
+nothing app-specific about it at all - so duplicating it into every
+single deployment's own image multiplies real storage and distribution
+cost by however many apps get deployed, for zero benefit. Ten deployed
+apps under the old design meant ten near-identical ~63MB images (one
+node caching all ten, or one app landing on ten different nodes, both
+pay this cost); the runtime bytes inside them are byte-for-byte
+identical every time.
+
+**The fix**: the runtime moves into its own image,
+`erts-drive.ext4` (`rootfs/build-erts-drive.sh` - stages exactly what
+`erlang/build.sh` produces, nothing else), attached to every VM as a
+second, read-only Firecracker block device rather than baked into the
+per-deployment `rootfs.ext4`. `rootfs.ext4` goes back to just
+init + busybox + one deployment's own release - back near this
+pipeline's *original* per-deployment size target, since the thing that
+blew past it is no longer in it.
+
+This is a real cross-component change, not just an image-pipeline one:
+
+- **`node-agent`'s `VmConfig`** gains `erts_source`/`erts_sha256`
+  alongside the existing `kernel_source`/`kernel_sha256`/
+  `rootfs_source`/`rootfs_sha256` pairs - required fields, not optional,
+  since this pipeline only ever boots BEAM releases and every one of
+  them needs the runtime. See `node-agent/src/api.rs` (`StartVmRequest`)
+  and `node-agent/src/vm_manager.rs`.
+- **`node-agent`'s image cache already does the hard part for free**:
+  `ImageCache::ensure_cached` (`node-agent/src/image_cache.rs`) is
+  already content-addressed by sha256, not per-deployment - a new
+  `ImageKind::Erts` fetched under the same `erts_sha256` for every
+  app's `VmConfig` is a cache hit after the first deployment on a given
+  node, no special-casing needed. This is *why* the split actually
+  delivers the saving, not just moves the bytes around: the runtime is
+  fetched and stored exactly once per node, not once per deployment.
+- **Drive registration order matters, and is now load-bearing**:
+  `FirecrackerLauncher::configure_and_start` registers the root drive
+  first, then the erts drive (`node-agent/src/vm_manager.rs`) -
+  Firecracker's virtio-blk devices enumerate in the order they were
+  registered with its API, so the erts drive deterministically lands at
+  `/dev/vdb` inside the guest. `init/src/main.rs`'s
+  `ERLANG_DRIVE_DEVICE` constant depends on this exact ordering; it's
+  not discovered at runtime.
+- **`init` mounts the erts drive itself**, read-only, at `/erlang`
+  (`mount_erlang_drive`) - after the pseudo-filesystems, before exec'ing
+  the release. Deliberately *non-fatal* on failure, unlike `/proc`/
+  `/sys`: a missing/failed mount means `entrypoint.sh`'s own `exec erl`
+  fails with a plain "not found" once it actually runs, a real,
+  debuggable outcome via the release's own exit status - consistent
+  with this component's existing "always reach `power_off`, let the
+  release's own outcome carry the diagnosis" philosophy (§2b), and it
+  keeps `verify/boot-time-test.sh`'s single-drive synthetic boots
+  (§4 - deliberately not exercising the full release path) working
+  unchanged, since they never attach a second drive at all.
+
+**Sizes, with the split** (see §4 for the full before/after):
+
+| Image | What's in it | Cached/fetched | Measured size |
+|---|---|---|---|
+| `rootfs.ext4` | init + busybox + one release + the vendored glibc closure (can't move to the shared drive - see below) | once per deployment | 19 MB |
+| `erts-drive.ext4` | the Erlang/OTP runtime tree alone | once per node, shared by every app on it | 52 MB |
+
+**Verified for real, on bare-metal KVM hardware** (`boot-time-bare-metal`
+in `.github/workflows/image-pipeline.yml`, then `node-agent-bare-metal.yml`
+against the resulting two-drive artifact set - the same dispatch pattern
+§5 already used, rerun against this split): confirms the `/dev/vdb`
+drive-ordering assumption above actually holds, not just in theory.
+Real console log from the boot: `init: booting release` ->
+`init: release exited status=exit code=1` - the identical successful
+outcome §5 already established for the single-image version, now with
+both drives attached and `configure_and_start`'s registration order
+(root, then erts) actually producing a working `/dev/vdb` on real
+hardware. Boot time unaffected: 219/222/228ms (min/median/max),
+matching §4's own pre-split numbers - the extra content this split
+moved around was never read during the measured kernel-boot-through-init
+window either way.
+
 ## 3. Reproducibility: what's pinned and where
 
 | Input | Pin | Where |
@@ -268,50 +349,71 @@ a hunt through the Dockerfiles.
 
 ## 4. Size and boot-time targets
 
-- **Base image size, revised from <50MB to <100MB - measured, not
-  guessed, and explained below.** `verify/check-image-size.sh` checks
-  this on every CI run, unconditionally - a real, always-on regression
-  gate, not a one-time manual check. `rootfs/build-rootfs.sh` sizes the
-  ext4 image itself close to actual staged content (content size + 25%
-  + 8MB floor) rather than a fixed generous size, so the check reflects
-  the image's real footprint.
+- **Base image size: two separate budgets, not one - see §2e for why
+  the images were split apart.** `verify/check-image-size.sh` checks
+  both on every CI run, unconditionally - a real, always-on regression
+  gate, not a one-time manual check. Both `build-rootfs.sh` and
+  `build-erts-drive.sh` (via the shared `lib-mkfs.sh`) size their own
+  ext4 image close to actual staged content (content size + 25% + a
+  floor) rather than a fixed generous size, so the checks reflect real
+  footprint.
 
-  The original 50MB target was set before anyone knew this rootfs would
-  need a real Erlang/OTP runtime bundled at all (§2d) - `gleam export
-  erlang-shipment` was wrongly assumed to be self-contained. Once
-  bundling a real ERTS became a known, confirmed hard requirement (not
-  optional, not deferrable - without it, `erl` never resolves and BEAM
-  never starts), 50MB stopped being reachable by any real trimming.
-  Real numbers, from CI's own build (`build-and-verify` in
+  All numbers below are from CI's own build (`build-and-verify` in
   `.github/workflows/image-pipeline.yml`) against a clean
-  `gleam export erlang-shipment` of control-plane - not a locally
-  reproduced one; an earlier version of this doc cited numbers from a
+  `gleam export erlang-shipment` of control-plane, not a locally
+  reproduced one - an earlier version of this doc cited numbers from a
   local rebuild whose `control-plane/build/` directory turned out to
   carry stray packages (`eex`/`elixir`/`mix`) left over from unrelated
-  local experimentation, inflating the release - and by extension the
-  whole image - above what a real, from-scratch export actually
-  produces:
+  local experimentation, inflating the release - and by extension every
+  image below - above what a real, from-scratch export actually
+  produces. Corrected here, sourced directly from CI's own logs.
+
+  **Before the split** (bundling the whole runtime straight into
+  `rootfs.ext4` - what the first version of §2d's ERTS-bundling work
+  did): a real CI build measured 44MB staged content, forcing the size
+  target up from the original <50MB to <100MB just to keep CI green
+  (the original 50MB was set before anyone knew a real ERTS had to be
+  bundled at all). Breakdown at the time:
 
   | Component | Size |
   |---|---|
-  | Erlang/OTP runtime (`erlang/` - kernel/stdlib/sasl/crypto/asn1/public_key/ssl, trimmed - see §2d) | 37 MB |
+  | Erlang/OTP runtime (kernel/stdlib/sasl/crypto/asn1/public_key/ssl, trimmed - see §2d) | 37 MB |
   | Vendored glibc closure (libc/libm/libgcc_s/libstdc++/libz/ld-linux, 6 files) | 5.3 MB |
-  | BusyBox (production exposure: `sh` + `dirname`) | 2.3 MB |
-  | init | 0.4 MB |
-  | control-plane's real, clean `erlang-shipment` release (its own + 19 real Hex dependencies' compiled `.beam` - `argv`, `backoff`, `gleam_stdlib`, `envoy`, `gleam_crypto`, `gleam_erlang`, `gleam_otp`, `gleam_time`, `exception`, `opentelemetry_api`, `pg_types`, `pgo`, `pog`, `filepath`, `simplifile`, `splitter`, `tom`, `cigogne`, `youid`) | well under 1 MB |
-  | **Staged content total** (CI's own reported figure) | **44 MB** |
-  | **rootfs.ext4** (staged content + 25% + ext4 metadata floor) | **63 MB** |
+  | BusyBox (production exposure: `sh` + `dirname`) + init | 2.7 MB |
+  | control-plane's real, clean release (its own + 19 real Hex dependencies' compiled `.beam`) | well under 1 MB |
+  | **rootfs.ext4** (all of the above, one image, staged content + ext4 overhead) | **63 MB** |
+
+  **After the split** (§2e - the runtime moves to its own
+  `erts-drive.ext4`, shared across every VM on a node instead of
+  duplicated per deployment): the same real CI build now measures:
+
+  | Image | What's in it | Real measured size |
+  |---|---|---|
+  | `rootfs.ext4` | init + busybox + control-plane's release + the ~5MB vendored glibc closure (stays per-deployment - see §2e for why it can't move) | **19 MB** (9 MB staged content) |
+  | `erts-drive.ext4` | the Erlang/OTP runtime tree alone | **52 MB** (35 MB staged content) |
+
+  `rootfs.ext4` is now back well within a <50MB per-deployment budget
+  (`verify/check-image-size.sh`'s default for `rootfs.ext4`/
+  `rootfs-debug.ext4`) - the thing that blew past the original target
+  is no longer in it. `erts-drive.ext4` carries the bulk of what used
+  to inflate every single deployment (<80MB budget, real headroom above
+  the measured 52MB), but it's fetched and cached exactly *once per
+  node* (§2e), not once per deployment - the real, node-wide storage
+  cost of the runtime is one 52MB image, not `N × 52MB` for `N`
+  deployed apps. For `N=10` deployed apps: `630MB` before the split
+  (`10 × 63MB`) vs `52MB + 10 × 19MB ≈ 242MB` after - a ~62% reduction,
+  growing with every additional app.
 
   The floor here - kernel+stdlib+crypto+erts alone, the minimum for
   *any* release that needs crypto (gleam_crypto, a real control-plane
   dependency, does) - is already ~28MB before ssl/public_key/asn1/sasl
-  or the glibc closure are even counted. `--disable-jit` was measured
-  as a possible further cut (`beam.smp` 10.6MB -> 8.5MB, stripped) but
-  rejected: only ~2MB saved against the ~13MB gap that needed closing,
-  not worth trading away JIT performance for. 100MB is chosen with real
-  headroom above the measured 63MB - not a number picked to just barely
-  pass today's build - to cover a bigger customer release than
-  control-plane's own comparatively tiny one.
+  are even counted, all of it now living in the shared image rather
+  than any one deployment's own. `--disable-jit` was measured as a
+  possible further cut to the runtime itself (`beam.smp` 10.6MB ->
+  8.5MB, stripped) but rejected: only ~2MB saved, not worth trading
+  away JIT performance for - and now that the runtime is a one-per-node
+  cost rather than a one-per-deployment one, that trade-off matters even
+  less than it did before the split.
 - **<300ms boot**: `verify/boot-time-test.sh` measures wall-clock from
   the `InstanceStart` API call to init's own first console log line,
   over 5 runs (plus a discarded warm-up), asserting the *median*. This

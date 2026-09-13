@@ -1,4 +1,5 @@
-//! Local cache for kernel/rootfs images, content-addressed by sha256.
+//! Local cache for kernel/rootfs/erts images, content-addressed by
+//! sha256.
 //!
 //! Real fetching (from wherever the control plane eventually publishes
 //! images) depends on "Build minimal rootfs/kernel image pipeline for
@@ -7,6 +8,15 @@
 //! `file://`/`http://` fetch-and-verify-and-cache so that once that
 //! pipeline exists and publishes over *some* URL, pointing this at it is
 //! a config change, not new code. See docs/design.md.
+//!
+//! Content-addressing by sha256 is exactly what makes `ImageKind::Erts`
+//! cheap to share: every deployed app's `VmConfig` points at the same
+//! `erts_sha256` (the shared Erlang/OTP runtime is the same bytes
+//! regardless of which app is deploying - see
+//! image-pipeline/docs/design.md §2e), so `ensure_cached` fetches and
+//! stores it exactly once per node no matter how many different apps
+//! that node ends up running, the same way it already avoids refetching
+//! an unchanged kernel/rootfs.
 //!
 //! No HTTPS: this agent's HTTP helpers (`crate::http`) don't do TLS, and
 //! adding a TLS stack was judged out of scope for this task - noted as a
@@ -24,6 +34,11 @@ use std::path::{Path, PathBuf};
 pub enum ImageKind {
     Kernel,
     Rootfs,
+    /// The shared Erlang/OTP runtime drive (`erts-drive.ext4` - see
+    /// image-pipeline/rootfs/build-erts-drive.sh) - attached to every VM
+    /// as a second, read-only block device rather than baked into each
+    /// deployment's own `Rootfs` image.
+    Erts,
 }
 
 impl ImageKind {
@@ -31,6 +46,7 @@ impl ImageKind {
         match self {
             ImageKind::Kernel => "kernel",
             ImageKind::Rootfs => "rootfs",
+            ImageKind::Erts => "erts",
         }
     }
 }

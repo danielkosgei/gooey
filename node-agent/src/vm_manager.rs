@@ -32,6 +32,14 @@ pub struct VmConfig {
     pub kernel_sha256: String,
     pub rootfs_source: String,
     pub rootfs_sha256: String,
+    /// The shared Erlang/OTP runtime drive (see
+    /// image-pipeline/rootfs/build-erts-drive.sh) - the same source/
+    /// checksum for every deployed app, so `ImageCache`'s own sha256
+    /// content-addressing (see image_cache.rs) fetches and stores it
+    /// exactly once per node regardless of how many different apps
+    /// end up running there.
+    pub erts_source: String,
+    pub erts_sha256: String,
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
 }
@@ -268,6 +276,10 @@ impl Launcher for FirecrackerLauncher {
                 &config.rootfs_sha256,
             )
             .map_err(|e| format!("rootfs image: {e}"))?;
+        let erts_path = self
+            .image_cache
+            .ensure_cached(ImageKind::Erts, &config.erts_source, &config.erts_sha256)
+            .map_err(|e| format!("erts image: {e}"))?;
 
         let tap_name = tap_name_for(&config.vm_id);
         let addresses = network::tap_addresses(&self.node_id, &config.vm_id);
@@ -333,6 +345,7 @@ impl Launcher for FirecrackerLauncher {
             &addresses.guest_ip,
             &kernel_path,
             &rootfs_path,
+            &erts_path,
         ) {
             let _ = handle.kill();
             let _ = network::delete_tap(&tap_name);
@@ -364,6 +377,7 @@ impl FirecrackerLauncher {
         guest_ip: &str,
         kernel_path: &std::path::Path,
         rootfs_path: &std::path::Path,
+        erts_path: &std::path::Path,
     ) -> Result<(), firecracker::ClientError> {
         let client = firecracker::Client::new(socket_path);
         client.wait_until_ready(self.api_ready_timeout)?;
@@ -372,6 +386,16 @@ impl FirecrackerLauncher {
             &format!("console=ttyS0 reboot=k panic=1 ip={guest_ip}::255.255.255.252::eth0:off"),
         )?;
         client.set_drive("rootfs", &rootfs_path.display().to_string(), true, false)?;
+        // Registered *after* the root drive, deliberately: the kernel
+        // enumerates virtio-blk devices in the order Firecracker's API
+        // received them, and `image-pipeline/init/src/main.rs`'s own
+        // `ERLANG_DRIVE_DEVICE` constant (`/dev/vdb`) depends on this
+        // being the second drive registered, every time - not something
+        // init can discover on its own. Read-only (`is_read_only:
+        // true`): this is the same shared runtime drive attached
+        // identically to every VM on this node, never written to by any
+        // one of them.
+        client.set_drive("erts", &erts_path.display().to_string(), false, true)?;
         client.set_machine_config(config.vcpu_count, config.mem_size_mib)?;
         client.set_network_interface("eth0", tap_name)?;
         client.start_instance()?;
@@ -503,6 +527,8 @@ pub mod test_support {
             kernel_sha256: "unused-in-fake-launcher".to_string(),
             rootfs_source: "file:///dev/null".to_string(),
             rootfs_sha256: "unused-in-fake-launcher".to_string(),
+            erts_source: "file:///dev/null".to_string(),
+            erts_sha256: "unused-in-fake-launcher".to_string(),
             vcpu_count: 1,
             mem_size_mib: 128,
         }

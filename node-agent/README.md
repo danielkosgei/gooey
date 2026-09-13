@@ -13,7 +13,12 @@ scheme), and the real verification that was run against a stand-in for
 - `src/firecracker.rs` — a thin client for Firecracker's API over its
   Unix-socket control interface.
 - `src/process.rs` — spawns and monitors a VM's OS process for exit.
-- `src/image_cache.rs` — content-addressed (sha256) kernel/rootfs cache.
+- `src/image_cache.rs` — content-addressed (sha256) kernel/rootfs/erts
+  cache. The erts image (the shared Erlang/OTP runtime every VM on a
+  node attaches identically - see
+  `image-pipeline/rootfs/build-erts-drive.sh`) is fetched and cached
+  exactly once per node this way, no matter how many different apps
+  end up deployed to it.
 - `src/network.rs` — per-VM tap device create/delete and addressing.
 - `src/vm_manager.rs` — the registry: start/stop/status, exit-event
   bookkeeping. Production VM launching is real (`FirecrackerLauncher`);
@@ -51,6 +56,8 @@ curl -X POST http://localhost:7777/vms -d '{
   "kernel_sha256": "...",
   "rootfs_source": "file:///path/to/rootfs.ext4",
   "rootfs_sha256": "...",
+  "erts_source": "file:///path/to/erts-drive.ext4",
+  "erts_sha256": "...",
   "vcpu_count": 1,
   "mem_size_mib": 128
 }'
