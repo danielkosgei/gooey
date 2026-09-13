@@ -55,8 +55,17 @@ fn main() {
 
     log("booting release");
 
+    // `run` is required, not optional: gleam's entrypoint.sh has no
+    // implicit default action. Its own `COMMAND="${1-default}"` falls
+    // back to the literal string "default" when no argument is given,
+    // which its case statement treats as invalid usage - printing a
+    // usage message and exiting 1 without ever reaching `erl` - found
+    // by actually running a real exported entrypoint.sh with no
+    // arguments, not guessed. "run" (as opposed to "shell", the only
+    // other valid subcommand) is what starts the release non-interactively.
     let child = match Command::new("/bin/sh")
         .arg(RELEASE_ENTRYPOINT)
+        .arg("run")
         .env("PATH", "/bin:/sbin")
         .spawn()
     {

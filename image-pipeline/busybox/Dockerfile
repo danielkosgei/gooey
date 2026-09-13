@@ -1,11 +1,13 @@
 # Reproducible build of a single static BusyBox binary providing /bin/sh
-# (ash) - needed to run the erlang-shipment's own vendor-provided
-# entrypoint.sh (see init/src/main.rs's module doc comment for why init
-# execs that instead of reimplementing its logic). Built with every
-# applet BusyBox ships (`defconfig`) but only `/bin/sh` is symlinked into
-# the production rootfs (see rootfs/build-rootfs.sh) - the debug variant
-# symlinks the rest via `busybox --install`. One build, two exposure
-# levels, rather than maintaining two separate BusyBox configs.
+# (ash) plus a small set of coreutils applets - needed to run the
+# erlang-shipment's own vendor-provided entrypoint.sh (see
+# init/src/main.rs's module doc comment for why init execs that instead
+# of reimplementing its logic). Built with every applet BusyBox ships
+# (`defconfig`) but only that audited set is symlinked into the
+# production rootfs (see rootfs/build-rootfs.sh's own comment for
+# exactly which applets and how they were determined) - the debug
+# variant symlinks the rest via `busybox --install`. One build, two
+# exposure levels, rather than maintaining two separate BusyBox configs.
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

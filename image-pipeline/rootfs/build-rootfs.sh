@@ -72,7 +72,19 @@ if [ "$DEBUG" = 1 ]; then
   # docs/design.md's "no auto-fallback-to-shell" note).
   ( cd "$STAGING/bin" && ./busybox --install -s . )
 else
+  # `/bin/sh` plus the specific coreutils applets a real
+  # `gleam export erlang-shipment` `entrypoint.sh` calls out to -
+  # audited by running that exact script (LF line endings, as a real
+  # Linux CI export produces) against this exact busybox binary with
+  # nothing else on PATH, found via a real bare-metal boot: without
+  # `dirname` it fails at `BASE=$(dirname "$0")` with "dirname: not
+  # found" (exit 127) before BEAM ever starts. Everything else the
+  # script uses (`case`/`set`/`shift`/`exec`/`echo`) is an ash
+  # builtin, not a separate applet - adding more than this measured
+  # set would just be defconfig's full exposure again, one symlink at
+  # a time.
   ln -s busybox "$STAGING/bin/sh"
+  ln -s busybox "$STAGING/bin/dirname"
 fi
 
 cp -a "$RELEASE_DIR/." "$STAGING/release/"

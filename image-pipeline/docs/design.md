@@ -136,10 +136,14 @@ testing this environment couldn't do (§5) to be confident it didn't
 break something the vendored `entrypoint.sh` relies on. The size/attack-
 surface tradeoff the task brief asks for ("no shell at all... may be
 more than you need... consider a debug variant") is instead applied at
-the *rootfs-staging* layer: the production image symlinks only
-`/bin/sh -> busybox` (§2a's one required use), while `--debug` runs
-`busybox --install` for the full applet set. One reproducible build,
-two exposure levels - see `rootfs/build-rootfs.sh`.
+the *rootfs-staging* layer: the production image symlinks `/bin/sh ->
+busybox` (§2a's one required use) plus `/bin/dirname` - the one other
+applet a real exported `entrypoint.sh` actually calls, found by running
+it for real against this exact busybox binary with nothing else on
+PATH (everything else the script does - `case`/`set`/`shift`/`exec`/
+`echo` - is an ash builtin, not a separate applet) - while `--debug`
+runs `busybox --install` for the full applet set. One reproducible
+build, two exposure levels - see `rootfs/build-rootfs.sh`.
 
 **Important**: the debug variant doesn't change `init`'s own behavior at
 all - it never auto-falls-back to a shell on release crash (that would
@@ -367,20 +371,50 @@ never runs from untrusted PR code):**
   self-tests, min=219ms / median=221ms / max=225ms -
   `boot-time-test.sh` exits `OK`, not `FAIL`, on this runner. See §4.
 
-**Still not verified anywhere:**
-- **Whether the release itself (ERTS/BEAM) actually starts and runs
-  correctly once `entrypoint.sh` execs it.** The boot-time
-  measurement stops at init's own "booting release" log line, right
-  *before* that exec - none of the runs so far waited to observe what
-  happened after. Worth a real check (does the guest reach a point
-  where the control-plane release is actually up, not just that init
-  got as far as starting it) before relying on this.
+**Whether the release itself (ERTS/BEAM) actually starts, checked for
+real** (found via a real bare-metal boot, not guessed): it didn't.
+`entrypoint.sh` crashed at `BASE=$(dirname "$0")` with `dirname: not
+found`, exit 127 - the production rootfs symlinked only `/bin/sh` into
+BusyBox, and ash's builtins (`case`/`set`/`shift`/`exec`/`echo`) don't
+cover `dirname`. Reproduced exactly (down to the same line and exit
+code) by running a real `gleam export erlang-shipment` output's
+`entrypoint.sh` against this component's own busybox binary with
+nothing else on `PATH`, and fixed by symlinking `/bin/dirname` too -
+see §2b and `rootfs/build-rootfs.sh`'s own comment for the audit that
+found this is the *only* other applet the script needs.
+
+That same real-execution test also found a second, separate bug behind
+the first: even with `dirname` fixed, `entrypoint.sh` never reached
+`erl` at all - `init/src/main.rs` execs it with no arguments, and
+gleam's `entrypoint.sh` has no implicit default action (`COMMAND=
+"${1-default}"` falls back to the literal string `"default"`, which
+the script's own `case` treats as invalid usage, printing a usage
+message and exiting 1). Fixed by passing `run` explicitly - see
+`init/src/main.rs`.
+
+**Still not fixed, and now confirmed rather than merely unverified**:
+with both of the above fixed, the same real-execution test hits a
+third wall - `erl: not found`. This isn't a BusyBox gap: `gleam export
+erlang-shipment` (confirmed by inspecting its actual output) bundles
+only the compiled `.beam` files for each OTP application, not an Erlang
+runtime - `entrypoint.sh` calls the plain `erl` on `PATH`, which is
+expected to come from an Erlang/OTP installation already present on
+the target machine (this is Gleam's own documented deployment
+contract, not a bug in its output). `rootfs/build-rootfs.sh` stages
+nothing that provides that - no `erts-<vsn>/` tree, no system Erlang
+install - so BEAM cannot start in this rootfs *at all* yet, regardless
+of which BusyBox applets are symlinked. This is a materially bigger
+gap than a missing coreutils applet (bundling a real ERTS build,
+sized and pinned the way §3's other inputs are, likely reshapes the
+<50MB budget in §4) and is left as its own follow-up rather than
+folded into this fix - see §6.
 - **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host) -
   blocked on §1a's node-agent-side gap regardless of KVM access.
 
-**Before relying on this in production**: confirm the release itself
-actually comes up after `entrypoint.sh` execs it (not just that init
-started it), and land the §1a node-agent fix before assuming console
+**Before relying on this in production**: bundle an Erlang runtime
+into the rootfs (the gap directly above) so `erl` actually resolves,
+then confirm the release comes all the way up after `entrypoint.sh`
+execs it - and land the §1a node-agent fix before assuming console
 output is observable anywhere.
 
 ## 6. Dependencies and follow-ups
@@ -397,6 +431,16 @@ output is observable anywhere.
   (`Stdio::piped()` or a per-VM log file in `process.rs`, plus something
   to read/forward it) before depending on VM console output being
   observable in production.
+- **Concrete follow-up, not vague, and now the actual blocker on a real
+  boot**: bundle an Erlang/OTP runtime (`erts-<vsn>/`, pinned and
+  checksummed the way kernel/busybox/init already are in §3) into
+  `rootfs/build-rootfs.sh`'s staging directory and put it on `PATH`,
+  so the plain `erl` that `entrypoint.sh` execs actually resolves - see
+  §5's "still not fixed" note for how this was found (a real
+  `entrypoint.sh` run against the current rootfs's exact BusyBox
+  exposure, not guessed). Out of scope for the BusyBox-applet fix this
+  revision made: this is a new build input with its own size/pinning
+  tradeoffs against §4's <50MB target, not another symlink.
 - **Depended on by**: "Implement standard (cold) deploy flow
   end-to-end" and everything else needing a real bootable image - see
   the task brief's own dependency list. Nothing was blocking on this
