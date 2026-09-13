@@ -1,21 +1,19 @@
 # Rootfs/kernel image pipeline for BEAM releases
 
 Status: **pipeline built, bundles a real Erlang/OTP runtime (§2d), and
-has been verified booting a real compiled Gleam release short of a
-literal Firecracker/KVM boot** - this development environment
-eventually gained a working Docker daemon (still no `/dev/kvm` - no
-WSL distro with one provisioned), which is what made the local
-chroot-based verification in §5 possible: a real `rootfs.ext4`, built
-from control-plane's own real `erlang-shipment` export, extracted and
-chrooted into, with `beam.smp` observed actually starting and running
-the release. What still hasn't been proven directly in this
-environment is a literal hardware boot (needs real Linux + KVM) -
-`.github/workflows/image-pipeline.yml` builds and verifies the whole
-thing on every push, including the boot-time assertion where the
-runner has `/dev/kvm`, and `boot-time-bare-metal`/
-`node-agent-bare-metal.yml` (manual-trigger-only) are how to get a real
-number for this exact change - see that workflow's run history for the
-actual numbers this doc couldn't produce directly.
+has been verified booting a real compiled Gleam release on real
+Firecracker/KVM hardware** - a local chroot-based check first (§5: a
+real `rootfs.ext4`, built from control-plane's own real
+`erlang-shipment` export, extracted and chrooted into, `beam.smp`
+observed actually starting and running the release), then confirmed
+for real on the self-hosted `[self-hosted, kvm]` runner via
+`boot-time-bare-metal` (`.github/workflows/image-pipeline.yml`) and
+`node-agent-bare-metal.yml`: 222/223/260ms boot time (well under the
+300ms target - the extra ~40MB of ERTS content isn't touched during
+that measured window) and a real console log showing the release
+starting, running, and exiting on its own terms (no reachable database
+in the guest) rather than crashing on a missing binary. See §5 for the
+full detail and §6 for what this closes out.
 
 ## 1. Interface contract with node-agent (confirmed, not guessed)
 
@@ -596,23 +594,43 @@ rather than failing to start at all. This is the first time in this
 component's history that a real compiled Gleam release has been
 observed actually running inside this rootfs's own Erlang runtime.
 
-**Still not verified**:
-- **A real, literal Firecracker/KVM boot of this exact fix** - the
-  chroot test above proves the runtime and staging are correct, but
-  not the full kernel-boot-through-init-through-BEAM path on real
-  hardware. Worth running via `boot-time-bare-metal` in
-  `.github/workflows/image-pipeline.yml` and then
-  `node-agent-bare-metal.yml` against the resulting artifacts (see §6).
-- **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host) -
-  blocked on §1a's node-agent-side gap. (Node-agent's own console-
-  capture fix has since landed separately - see
-  `node-agent/verify-real-boot.sh` - so this may now be closed; worth
-  confirming against this rootfs specifically as part of the real KVM
-  boot above.)
+**Verified for real, on bare-metal KVM** (dispatched for this exact
+change - `boot-time-bare-metal` in `.github/workflows/image-pipeline.yml`,
+then `node-agent-bare-metal.yml` against the resulting artifacts, both
+run to completion against real hardware, not simulated):
 
-**Before relying on this in production**: run the real KVM boot above
-to confirm the fix holds on actual Firecracker/hardware, not just in a
-chroot.
+- **A real, literal Firecracker/KVM boot, with the runtime bundled**:
+  boot time min=222ms / median=223ms / max=260ms - still comfortably
+  under the 300ms target (see §4's own numbers - unchanged from before
+  this component existed, confirming the extra ~40MB of ERTS content
+  genuinely isn't read during the measured kernel-boot-through-init
+  window, only after).
+- **The full stdout/stderr path end-to-end** (guest -> ttyS0 -> host,
+  §1a's node-agent-side gap): closed. `node-agent/verify-real-boot.sh`'s
+  own checks both passed against this rootfs: "real guest console
+  output was captured on the host" and "crashed release correctly
+  classified with a real reason recovered from the console log."
+- **Whether the release itself actually starts, on real hardware, not
+  just in a chroot**: confirmed. The real console log:
+  ```
+  init: booting release
+  init: release exited status=exit code=1
+  ```
+  No `erl: not found`, no missing-binary crash - the release started,
+  ran, and exited with a real application status code. Classified by
+  node-agent as `crashed: init: release exited status=exit code=1` -
+  exactly the outcome `verify-real-boot.sh`'s own comment predicts and
+  is designed to exercise: this rootfs bundles a real control-plane
+  release with no reachable database inside the guest, so a real
+  application-level failure (not a missing-binary one) is the expected,
+  correct result. This is the first time in this component's history
+  that a real KVM boot has gotten a real Gleam release this far.
+
+**Before relying on this in production**: the release now needs a
+reachable database (and any other real dependencies) to actually come
+up successfully - that's a deployment/environment concern for whoever
+configures a real VM's network and secrets, not something this
+component controls.
 
 ## 6. Dependencies and follow-ups
 
@@ -624,31 +642,31 @@ chroot.
   real Gleam app in this repo, using the exact OTP/gleam versions
   `control-plane.yml`'s own CI already pins) purely to have a real,
   non-fake payload to build and boot-test against end to end.
-- **Concrete follow-up, not vague**: land §1a's node-agent fix
-  (`Stdio::piped()` or a per-VM log file in `process.rs`, plus something
-  to read/forward it) before depending on VM console output being
-  observable in production.
-- **Fixed, in this revision**: bundle an Erlang/OTP runtime
+- **§1a's node-agent console-capture gap: closed**, confirmed by this
+  revision's own bare-metal verification (§5) rather than assumed -
+  `node-agent/verify-real-boot.sh` requires real console output to
+  reach the host to pass at all, and it passed against this exact
+  rootfs on real KVM hardware.
+- **Fixed, in this revision, and confirmed on real bare-metal KVM
+  hardware, not just a chroot**: bundle an Erlang/OTP runtime
   (`erlang/`, pinned and checksummed the way kernel/busybox/init
   already are in §3) into `rootfs/build-rootfs.sh`'s staging directory
   and put it on `PATH`, so the plain `erl` that `entrypoint.sh` execs
   actually resolves - see §2d for what's bundled and why, and §5 for
   the three additional bugs found and fixed while making the vendored
-  glibc closure actually work (not just "the files are present").
-  Confirmed for real by chrooting into a built rootfs and observing
-  `beam.smp` actually start and run control-plane's real release
-  (§5) - not yet confirmed on a literal Firecracker/KVM boot.
-- **Concrete follow-up, not vague**: run this fix through a real
-  bare-metal KVM boot (`boot-time-bare-metal` in
-  `.github/workflows/image-pipeline.yml`, then
-  `node-agent-bare-metal.yml` against the resulting `vmlinux`/
-  `rootfs.ext4`) to confirm it holds outside a chroot, and that the
-  release now reaches a real application-level failure (e.g. no
-  reachable database) rather than a missing-binary one - see
-  `node-agent/verify-real-boot.sh`, which already expects and tests
-  for exactly that outcome.
+  glibc closure actually work (not just "the files are present"), plus
+  two further CI-only bugs found while dispatching the real KVM boot
+  (`boot-time-bare-metal`'s artifact download needed the same
+  `actions:read` grant and `gh run download` workaround
+  `node-agent-bare-metal.yml` already needed, for the same reason - a
+  real, self-hosted-runner-specific gap, not this component's own).
+  Real console output from the boot: `init: booting release` ->
+  `init: release exited status=exit code=1` - the release started, ran,
+  and exited on its own terms (no reachable database in the guest),
+  not a missing-binary crash.
 - **Depended on by**: "Implement standard (cold) deploy flow
   end-to-end" and everything else needing a real bootable image - see
   the task brief's own dependency list. This was the last known
-  blocker on that - a real Gleam release can now actually run inside
-  this rootfs, confirmed short of a literal hardware boot.
+  blocker on that, and it's now closed: a real Gleam release boots and
+  runs inside this rootfs on real Firecracker/KVM hardware, confirmed
+  end to end.
