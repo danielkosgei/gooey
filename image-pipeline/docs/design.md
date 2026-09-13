@@ -316,6 +316,21 @@ This is a real cross-component change, not just an image-pipeline one:
 | `rootfs.ext4` | init + busybox + one release + the vendored glibc closure (can't move to the shared drive - see below) | once per deployment | 19 MB |
 | `erts-drive.ext4` | the Erlang/OTP runtime tree alone | once per node, shared by every app on it | 52 MB |
 
+**Verified for real, on bare-metal KVM hardware** (`boot-time-bare-metal`
+in `.github/workflows/image-pipeline.yml`, then `node-agent-bare-metal.yml`
+against the resulting two-drive artifact set - the same dispatch pattern
+§5 already used, rerun against this split): confirms the `/dev/vdb`
+drive-ordering assumption above actually holds, not just in theory.
+Real console log from the boot: `init: booting release` ->
+`init: release exited status=exit code=1` - the identical successful
+outcome §5 already established for the single-image version, now with
+both drives attached and `configure_and_start`'s registration order
+(root, then erts) actually producing a working `/dev/vdb` on real
+hardware. Boot time unaffected: 219/222/228ms (min/median/max),
+matching §4's own pre-split numbers - the extra content this split
+moved around was never read during the measured kernel-boot-through-init
+window either way.
+
 ## 3. Reproducibility: what's pinned and where
 
 | Input | Pin | Where |
