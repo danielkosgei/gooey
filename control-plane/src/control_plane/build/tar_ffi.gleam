@@ -27,3 +27,12 @@ pub fn list_entries(
 /// `ingest.validate_entries` - this performs no safety checks of its own.
 @external(erlang, "control_plane_build_tar_ffi", "extract")
 pub fn extract(archive: BitArray, work_dir: String) -> Result(Nil, String)
+
+/// Creates a gzip-compressed tarball at `dest_path` containing
+/// `source_dir`'s contents (not `source_dir` itself as a wrapping top-
+/// level entry - matching `tar czf dest_path -C source_dir .`, what
+/// `build/orchestrate.gleam` needs to package a `gleam export
+/// erlang-shipment` output tree the same shape it came out of the
+/// sandbox in).
+@external(erlang, "control_plane_build_tar_ffi", "create_gzip")
+pub fn create_gzip(source_dir: String, dest_path: String) -> Result(Nil, String)

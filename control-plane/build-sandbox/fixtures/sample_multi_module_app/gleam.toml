@@ -1,0 +1,13 @@
+name = "sample_multi_module_app"
+version = "1.0.0"
+target = "erlang"
+
+# Deliberately not just hello-world: a real cross-module dependency
+# (greeter/task_list importing each other and gleam/stdlib) plus a real
+# Hex dependency with its own FFI (simplifile wraps Erlang file
+# operations) - see build/orchestrate.gleam's fixture-based test, which
+# needs exactly this to catch cross-module and dependency-resolution
+# issues a single-file app wouldn't exercise at all.
+[dependencies]
+gleam_stdlib = "1.0.5"
+simplifile = "2.7.0"

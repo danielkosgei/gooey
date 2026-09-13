@@ -4,4 +4,4 @@
 update releases
 set status = $2
 where id = $1
-returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at;
+returning id, app_id, version, artifact_ref, strategy, status, previous_release_id, created_by, created_at, build_log_ref;

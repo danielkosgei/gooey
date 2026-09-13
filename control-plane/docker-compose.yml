@@ -17,5 +17,29 @@ services:
       timeout: 3s
       retries: 15
 
+  # S3-compatible object storage for build artifacts and logs - see
+  # build/artifact_storage.gleam. `garage.toml` is this service's
+  # config (rpc_secret/admin_token there are throwaway dev values, same
+  # spirit as POSTGRES_PASSWORD above). Unlike postgres, a fresh Garage
+  # node has no bucket or access keys until `scripts/init-garage.sh` is
+  # run once against it (see that script and the README) - `docker
+  # compose up` alone starts an empty cluster, not a ready-to-use one.
+  garage:
+    image: dxflrs/garage:v2.2.0
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    ports:
+      - "3900:3900" # S3 API
+      - "3903:3903" # admin API (scripts/init-garage.sh uses this)
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
 volumes:
   postgres-data:
+  garage-meta:
+  garage-data:
