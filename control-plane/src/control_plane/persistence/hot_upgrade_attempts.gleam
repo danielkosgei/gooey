@@ -104,7 +104,7 @@ pub fn list_for_instance(
   }
 }
 
-fn to_sql_status(status: AttemptStatus) -> sql.HotUpgradeAttemptStatus {
+fn to_sql_status(status: AttemptStatus) -> sql.HotUpgradeStatus {
   case status {
     Pending -> sql.Queued
     Installed -> sql.Installed
@@ -113,7 +113,7 @@ fn to_sql_status(status: AttemptStatus) -> sql.HotUpgradeAttemptStatus {
   }
 }
 
-fn from_sql_status(status: sql.HotUpgradeAttemptStatus) -> AttemptStatus {
+fn from_sql_status(status: sql.HotUpgradeStatus) -> AttemptStatus {
   case status {
     sql.Queued -> Pending
     sql.Installed -> Installed

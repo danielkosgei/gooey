@@ -296,7 +296,7 @@ pub type CreateHotUpgradeAttemptRow {
     instance_id: Uuid,
     from_release_id: Uuid,
     to_release_id: Uuid,
-    status: HotUpgradeAttemptStatus,
+    status: HotUpgradeStatus,
     detail: Option(String),
     created_at: Timestamp,
     updated_at: Timestamp,
@@ -322,7 +322,7 @@ pub fn create_hot_upgrade_attempt(
     use instance_id <- decode.field(1, uuid_decoder())
     use from_release_id <- decode.field(2, uuid_decoder())
     use to_release_id <- decode.field(3, uuid_decoder())
-    use status <- decode.field(4, hot_upgrade_attempt_status_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
     use detail <- decode.field(5, decode.optional(decode.string))
     use created_at <- decode.field(6, pog.timestamp_decoder())
     use updated_at <- decode.field(7, pog.timestamp_decoder())
@@ -1295,7 +1295,7 @@ pub type ListHotUpgradeAttemptsForInstanceRow {
     instance_id: Uuid,
     from_release_id: Uuid,
     to_release_id: Uuid,
-    status: HotUpgradeAttemptStatus,
+    status: HotUpgradeStatus,
     detail: Option(String),
     created_at: Timestamp,
     updated_at: Timestamp,
@@ -1319,7 +1319,7 @@ pub fn list_hot_upgrade_attempts_for_instance(
     use instance_id <- decode.field(1, uuid_decoder())
     use from_release_id <- decode.field(2, uuid_decoder())
     use to_release_id <- decode.field(3, uuid_decoder())
-    use status <- decode.field(4, hot_upgrade_attempt_status_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
     use detail <- decode.field(5, decode.optional(decode.string))
     use created_at <- decode.field(6, pog.timestamp_decoder())
     use updated_at <- decode.field(7, pog.timestamp_decoder())
@@ -1755,7 +1755,7 @@ pub type UpdateHotUpgradeAttemptStatusRow {
     instance_id: Uuid,
     from_release_id: Uuid,
     to_release_id: Uuid,
-    status: HotUpgradeAttemptStatus,
+    status: HotUpgradeStatus,
     detail: Option(String),
     created_at: Timestamp,
     updated_at: Timestamp,
@@ -1775,7 +1775,7 @@ pub type UpdateHotUpgradeAttemptStatusRow {
 pub fn update_hot_upgrade_attempt_status(
   db: pog.Connection,
   id: Uuid,
-  arg_2: HotUpgradeAttemptStatus,
+  arg_2: HotUpgradeStatus,
   arg_3: String,
 ) -> Result(pog.Returned(UpdateHotUpgradeAttemptStatusRow), pog.QueryError) {
   let decoder = {
@@ -1783,7 +1783,7 @@ pub fn update_hot_upgrade_attempt_status(
     use instance_id <- decode.field(1, uuid_decoder())
     use from_release_id <- decode.field(2, uuid_decoder())
     use to_release_id <- decode.field(3, uuid_decoder())
-    use status <- decode.field(4, hot_upgrade_attempt_status_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
     use detail <- decode.field(5, decode.optional(decode.string))
     use created_at <- decode.field(6, pog.timestamp_decoder())
     use updated_at <- decode.field(7, pog.timestamp_decoder())
@@ -1812,7 +1812,7 @@ returning id, instance_id, from_release_id, to_release_id, status, detail, creat
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(id)))
-  |> pog.parameter(hot_upgrade_attempt_status_encoder(arg_2))
+  |> pog.parameter(hot_upgrade_status_encoder(arg_2))
   |> pog.parameter(pog.text(arg_3))
   |> pog.returning(decoder)
   |> pog.execute(db)
@@ -2194,33 +2194,31 @@ returning id, app_id, region_id, desired_release_id, desired_replica_count, crea
 
 // --- Enums -------------------------------------------------------------------
 
-/// Corresponds to the Postgres `hot_upgrade_attempt_status` enum.
+/// Corresponds to the Postgres `hot_upgrade_status` enum.
 ///
 /// > 🐿️ This type definition was generated automatically using v4.7.0 of the
 /// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
 ///
-pub type HotUpgradeAttemptStatus {
+pub type HotUpgradeStatus {
   Errored
   Permanent
   Installed
   Queued
 }
 
-fn hot_upgrade_attempt_status_decoder() -> decode.Decoder(
-  HotUpgradeAttemptStatus,
-) {
-  use hot_upgrade_attempt_status <- decode.then(decode.string)
-  case hot_upgrade_attempt_status {
+fn hot_upgrade_status_decoder() -> decode.Decoder(HotUpgradeStatus) {
+  use hot_upgrade_status <- decode.then(decode.string)
+  case hot_upgrade_status {
     "errored" -> decode.success(Errored)
     "permanent" -> decode.success(Permanent)
     "installed" -> decode.success(Installed)
     "queued" -> decode.success(Queued)
-    _ -> decode.failure(Errored, "HotUpgradeAttemptStatus")
+    _ -> decode.failure(Errored, "HotUpgradeStatus")
   }
 }
 
-fn hot_upgrade_attempt_status_encoder(hot_upgrade_attempt_status) -> pog.Value {
-  case hot_upgrade_attempt_status {
+fn hot_upgrade_status_encoder(hot_upgrade_status) -> pog.Value {
+  case hot_upgrade_status {
     Errored -> "errored"
     Permanent -> "permanent"
     Installed -> "installed"

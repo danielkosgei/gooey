@@ -20,14 +20,22 @@
 -- for `instance_status.failed`. `persistence/hot_upgrade_attempts.gleam`'s
 -- own `AttemptStatus` type still calls these `Pending`/`Failed` at the
 -- application level, independent of the column's on-disk label.
-create type hot_upgrade_attempt_status as enum ('queued', 'installed', 'permanent', 'errored');
+--
+-- Named `hot_upgrade_status`, not `hot_upgrade_attempt_status`: the
+-- longer name pushes squirrel's own generated
+-- `hot_upgrade_attempt_status_decoder() -> decode.Decoder(HotUpgradeAttemptStatus)`
+-- signature past `gleam format`'s line-length limit, and squirrel's own
+-- raw output is what `gleam run -m squirrel check` (run in CI) demands
+-- byte-for-byte - `gleam format` wrapping it afterward makes that check
+-- fail instead. Found for real via a failed CI run, not guessed.
+create type hot_upgrade_status as enum ('queued', 'installed', 'permanent', 'errored');
 
 create table hot_upgrade_attempts (
   id uuid primary key default gen_random_uuid(),
   instance_id uuid not null references instances (id) on delete cascade,
   from_release_id uuid not null references releases (id),
   to_release_id uuid not null references releases (id),
-  status hot_upgrade_attempt_status not null default 'queued',
+  status hot_upgrade_status not null default 'queued',
   detail text,
   created_at timestamp not null default (now() at time zone 'utc'),
   updated_at timestamp not null default (now() at time zone 'utc')
@@ -38,6 +46,6 @@ create index hot_upgrade_attempts_instance_id_idx on hot_upgrade_attempts (insta
 --- migration:down
 
 drop table hot_upgrade_attempts;
-drop type hot_upgrade_attempt_status;
+drop type hot_upgrade_status;
 
 --- migration:end
