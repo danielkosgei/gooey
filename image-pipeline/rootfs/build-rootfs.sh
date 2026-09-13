@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/../out}"
 INIT_BIN="${INIT_BIN:-$OUT_DIR/init}"
 BUSYBOX_BIN="${BUSYBOX_BIN:-$OUT_DIR/busybox}"
+ERLANG_DIR="${ERLANG_DIR:-$OUT_DIR/erlang}"
+ERLANG_LIBS_DIR="${ERLANG_LIBS_DIR:-$OUT_DIR/erlang-libs}"
 DEBUG=0
 OUT_FILE=""
 RELEASE_DIR="${RELEASE_DIR:-}"
@@ -37,6 +39,8 @@ done
 [ -f "$RELEASE_DIR/entrypoint.sh" ] || { echo "RELEASE_DIR ($RELEASE_DIR) has no entrypoint.sh at its root - doesn't look like an erlang-shipment" >&2; exit 1; }
 [ -x "$INIT_BIN" ] || { echo "init binary not found/executable at $INIT_BIN - run init/build.sh first" >&2; exit 1; }
 [ -x "$BUSYBOX_BIN" ] || { echo "busybox binary not found/executable at $BUSYBOX_BIN - run busybox/build.sh first" >&2; exit 1; }
+[ -x "$ERLANG_DIR/bin/erl" ] || { echo "erlang runtime not found at $ERLANG_DIR/bin/erl - run erlang/build.sh first" >&2; exit 1; }
+[ -d "$ERLANG_LIBS_DIR" ] || { echo "erlang shared-library closure not found at $ERLANG_LIBS_DIR - run erlang/build.sh first" >&2; exit 1; }
 command -v mkfs.ext4 >/dev/null || { echo "mkfs.ext4 not found - install e2fsprogs" >&2; exit 1; }
 
 if [ -z "$OUT_FILE" ]; then
@@ -86,6 +90,20 @@ else
   ln -s busybox "$STAGING/bin/sh"
   ln -s busybox "$STAGING/bin/dirname"
 fi
+
+# The Erlang/OTP runtime entrypoint.sh's bare `exec erl` (see
+# erlang/Dockerfile and init/src/main.rs's PATH for why "bare" is fine
+# here) needs on PATH, plus the small glibc shared-library closure it's
+# dynamically linked against - see erlang/build.sh's own comment for why
+# this tree isn't statically linked like init/busybox are. $ERLANG_DIR
+# already sits at /erlang (erlang/Dockerfile's own --prefix), so it's
+# copied in at that same absolute path; $ERLANG_LIBS_DIR mirrors real
+# absolute library paths (e.g. lib/x86_64-linux-gnu/libc.so.6,
+# lib64/ld-linux-x86-64.so.2) under its own root, so merging it directly
+# into $STAGING reproduces those exact paths inside the guest, matching
+# what each binary's own ELF headers (DT_NEEDED/PT_INTERP) reference.
+cp -a "$ERLANG_DIR" "$STAGING/erlang"
+cp -a "$ERLANG_LIBS_DIR/." "$STAGING/"
 
 cp -a "$RELEASE_DIR/." "$STAGING/release/"
 chmod +x "$STAGING/release/entrypoint.sh"

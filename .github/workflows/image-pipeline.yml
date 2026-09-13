@@ -62,6 +62,10 @@ jobs:
         run: ./busybox/build.sh
         working-directory: image-pipeline
 
+      - name: Build erlang runtime
+        run: ./erlang/build.sh
+        working-directory: image-pipeline
+
       - name: Build kernel
         run: ./kernel/build.sh
         working-directory: image-pipeline
