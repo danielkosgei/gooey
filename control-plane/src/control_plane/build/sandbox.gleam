@@ -42,10 +42,18 @@ import gleam/option.{None, Some}
 import gleam/string
 import simplifile
 
-/// The build-sandbox image, pinned by digest (see
-/// `build-sandbox/Dockerfile`) rather than just a tag, for the same
-/// reproducibility reason `image-pipeline`'s own Dockerfiles pin their
-/// base images by digest.
+/// The build-sandbox image tag. Not itself a content pin - `:latest`
+/// is exactly as mutable as it looks, since this is a *locally built*
+/// image (`docker build -t gooey-build-sandbox:latest -f
+/// build-sandbox/Dockerfile build-sandbox/`, see the root README), not
+/// something pulled from a registry. `build-sandbox/Dockerfile`'s own
+/// base image *is* pinned by digest, same reproducibility reasoning as
+/// `image-pipeline`'s Dockerfiles - but that only fixes what a fresh
+/// `docker build` produces, not this tag's own history of builds. Code
+/// that needs to know whether the sandbox has actually changed (see
+/// `build/hex_cache.gleam`'s artifact-cache key, which must invalidate
+/// on a real toolchain change) should use `image_id`, not this
+/// constant, for exactly that reason.
 pub const sandbox_image = "gooey-build-sandbox:latest"
 
 pub type SandboxOutcome {
@@ -145,6 +153,30 @@ fn user_args() -> List(String) {
   case run_id("-u"), run_id("-g") {
     Ok(uid), Ok(gid) -> ["--user", uid <> ":" <> gid]
     _, _ -> []
+  }
+}
+
+/// The sandbox image's real, current content identity (`docker image
+/// inspect`'s own `.Id`, a `sha256:...` digest of the image as it
+/// actually exists locally right now) - what `sandbox_image`'s own doc
+/// comment explains that constant *isn't*. `Error(Nil)` if the image
+/// hasn't been built yet or `docker`/`id` itself is unavailable;
+/// callers needing this for cache-key correctness (see
+/// `build/hex_cache.gleam`) should treat that as "don't trust any
+/// cache," not as a reason to fail the build outright - a build can
+/// still proceed without ever touching the cache.
+pub fn image_id() -> Result(String, Nil) {
+  case
+    shell.run(
+      command: "docker",
+      args: ["image", "inspect", sandbox_image, "--format", "{{.Id}}"],
+      cwd: None,
+      env: [],
+      timeout_ms: Some(10_000),
+    )
+  {
+    Ok(shell.CommandResult(0, output)) -> Ok(string.trim(output))
+    _ -> Error(Nil)
   }
 }
 
