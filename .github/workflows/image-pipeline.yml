@@ -104,6 +104,14 @@ jobs:
     needs: build-and-verify
     runs-on: [self-hosted, kvm]
     timeout-minutes: 10
+    # download-artifact needs actions:read explicitly - the default
+    # GITHUB_TOKEN doesn't have it for this runner (found via a real
+    # "HTTP 403: Resource not accessible by integration" failure here,
+    # not guessed). node-agent-bare-metal.yml already needed the exact
+    # same grant for the same reason - see its own comment.
+    permissions:
+      actions: read
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
