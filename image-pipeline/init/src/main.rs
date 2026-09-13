@@ -137,26 +137,31 @@ fn mount_pseudo_filesystems() {
     }
 }
 
-/// Mounts the shared Erlang/OTP runtime drive (see rootfs/build-rootfs.sh's
-/// `/erlang` mount point and build-erts-drive.sh's own image) read-only
-/// - it's the same drive shared, unmodified, across every VM on a node,
-/// matching `is_read_only: true` on the Firecracker side (see
-/// node-agent/src/vm_manager.rs).
+/// Mounts the shared Erlang/OTP runtime drive read-only (see
+/// rootfs/build-rootfs.sh's `/erlang` mount point and
+/// build-erts-drive.sh's own image), the same drive shared unmodified
+/// across every VM on a node, matching `is_read_only: true` on the
+/// Firecracker side (see node-agent/src/vm_manager.rs).
 ///
-/// Deliberately *not* fatal on failure, unlike /proc and /sys above:
-/// a missing/failed-to-mount runtime drive means entrypoint.sh's own
-/// `exec erl` will fail with a plain "not found" once it actually runs
-/// - a real, debuggable outcome via the release's own exit status (see
+/// Deliberately *not* fatal on failure, unlike /proc and /sys above.
+/// A missing/failed-to-mount runtime drive means entrypoint.sh's own
+/// `exec erl` will fail with a plain "not found" once it actually runs,
+/// a real, debuggable outcome via the release's own exit status (see
 /// `report_exit`), consistent with this component's existing philosophy
 /// of always reaching `power_off` and letting the release's own outcome
 /// carry the diagnosis (see docs/design.md's "no auto-fallback-to-shell"
 /// note) rather than init itself refusing to boot further. This also
 /// keeps `verify/boot-time-test.sh`'s single-drive synthetic boots
-/// (deliberately not exercising the full release path - see
+/// (deliberately not exercising the full release path, see
 /// docs/design.md §4) working unchanged: they have no second drive to
 /// mount at all, and were never meant to.
 fn mount_erlang_drive() {
-    match mount(ERLANG_DRIVE_DEVICE, ERLANG_MOUNT_POINT, "ext4", libc::MS_RDONLY) {
+    match mount(
+        ERLANG_DRIVE_DEVICE,
+        ERLANG_MOUNT_POINT,
+        "ext4",
+        libc::MS_RDONLY,
+    ) {
         Ok(()) => {}
         Err(e) => log(&format!(
             "mount {ERLANG_DRIVE_DEVICE} on {ERLANG_MOUNT_POINT} failed (non-fatal, release will fail to find erl): {e}"
