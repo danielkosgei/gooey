@@ -106,10 +106,26 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
-        with:
-          name: image-pipeline-out
-          path: image-pipeline/out
+
+      # `actions/download-artifact@v4` fails outright on this runner -
+      # `Unable to make request: ETIMEDOUT` from its own `ListArtifacts`
+      # call, reproduced on two separate dispatches, not a one-off blip
+      # (found via a real dispatch against this exact runner, not
+      # guessed). `node-agent-bare-metal.yml` already hit a different
+      # failure mode from the same action on the same class of runner
+      # (`Resource not accessible by integration`) and worked around it
+      # the same way - `gh run download` doesn't go through whatever
+      # this runner's network can't reach.
+      - name: Download build-and-verify artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p image-pipeline/out
+          gh run download "${{ github.run_id }}" \
+            -n image-pipeline-out \
+            -D image-pipeline/out
+        env:
+          GH_TOKEN: ${{ github.token }}
+
       - run: ./verify/boot-time-test.sh
         working-directory: image-pipeline
 
