@@ -10,6 +10,7 @@
 //// nothing to do with Gooey's own CI/CD, a separate concern.
 
 import control_plane/build/artifact_storage.{type StorageConfig}
+import control_plane/build/compile_diagnostics
 import control_plane/build/hex_cache
 import control_plane/build/manifest.{type Manifest}
 import control_plane/build/project.{type ProjectDescriptor}
@@ -19,6 +20,7 @@ import control_plane/persistence/ids.{type ApplicationId}
 import control_plane/persistence/releases.{type Release, type ReleaseStrategy}
 import gleam/bit_array
 import gleam/crypto
+import gleam/json
 import gleam/option.{None, Some}
 import gleam/string
 import pog
@@ -92,7 +94,8 @@ pub fn build_and_publish(
   {
     Error(sandbox_error) -> {
       let log = sandbox_log(sandbox_error)
-      use log_ref <- try_upload_log(storage, release, log)
+      let outcome = compile_diagnostics.diagnose_sandbox_error(sandbox_error)
+      use log_ref <- try_upload_log(storage, release, log, outcome)
       use failed_release <- try_persistence(releases.complete_build(
         db,
         release.id,
@@ -135,7 +138,8 @@ fn finish_successful_build(
           let artifact_key =
             artifact_key(app_id_string(release), project_manifest, content_hash)
 
-          use log_ref <- try_upload_log(storage, release, log)
+          let outcome = compile_diagnostics.diagnose(0, log)
+          use log_ref <- try_upload_log(storage, release, log, outcome)
 
           case
             artifact_storage.upload(
@@ -251,6 +255,7 @@ fn try_upload_log(
   storage: StorageConfig,
   release: Release,
   log: String,
+  outcome: compile_diagnostics.BuildOutcome,
   next: fn(String) -> Result(a, BuildError),
 ) -> Result(a, BuildError) {
   let log_path = "/tmp/gooey-build-log-" <> uuid.v4_string()
@@ -270,8 +275,52 @@ fn try_upload_log(
       let _ = simplifile.delete(log_path)
       case upload_result {
         Error(err) -> Error(UploadFailed(release, storage_error_reason(err)))
-        Ok(Nil) -> next(log_key)
+        Ok(Nil) -> {
+          upload_diagnostics_best_effort(storage, release, outcome)
+          next(log_key)
+        }
       }
+    }
+  }
+}
+
+/// Uploads the structured diagnostics derived from this same build's
+/// log, at the sibling key `<log_key without ".log"> <>
+/// ".diagnostics.json"` - deliberately derivable from `build_log_ref`
+/// alone rather than needing its own column on `Release`, since
+/// nothing outside this module reads it yet (the CLI and web UI tasks
+/// this feeds into are still Backlog/Unassigned - see this task's own
+/// brief). Best-effort: the raw log (already uploaded above) is the
+/// load-bearing artifact and the actual escape hatch this task's own
+/// brief calls for - a structured-diagnostics upload failure shouldn't
+/// turn an otherwise-successful (or already correctly-failed) build
+/// into a different kind of failure over what's purely a UX
+/// improvement.
+fn upload_diagnostics_best_effort(
+  storage: StorageConfig,
+  release: Release,
+  outcome: compile_diagnostics.BuildOutcome,
+) -> Nil {
+  let diagnostics_path = "/tmp/gooey-build-diagnostics-" <> uuid.v4_string()
+  let diagnostics_key =
+    "logs/"
+    <> app_id_string(release)
+    <> "/"
+    <> uuid.to_string(release.id.uuid)
+    <> ".diagnostics.json"
+  let json_text = compile_diagnostics.outcome_to_json(outcome) |> json.to_string
+
+  case simplifile.write(diagnostics_path, json_text) {
+    Error(_) -> Nil
+    Ok(Nil) -> {
+      let _ =
+        artifact_storage.upload(
+          storage,
+          local_path: diagnostics_path,
+          key: diagnostics_key,
+        )
+      let _ = simplifile.delete(diagnostics_path)
+      Nil
     }
   }
 }

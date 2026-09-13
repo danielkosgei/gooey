@@ -156,6 +156,12 @@ verification.
   sandboxed build entirely rather than re-fetching/recompiling. See
   `docs/build-orchestration.md`'s "Dependency caching" section for the
   design and the real measured speedup.
+- `src/control_plane/build/compile_diagnostics.gleam` — structures a
+  build's raw compiler output into `{severity, title, file, line, column,
+  message}` diagnostics instead of a raw text dump, uploaded as JSON
+  alongside the log. See `docs/build-orchestration.md`'s "Compile
+  diagnostics" section for the parsing approach and why it's a text
+  parser rather than a JSON compiler flag.
 - `src/control_plane/build/artifact_storage.gleam` — S3-compatible object
   storage (works against Garage, MinIO, or real S3) via the `mc` CLI.
 - `src/control_plane/build/shell.gleam` +
