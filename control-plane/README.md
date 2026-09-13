@@ -11,8 +11,10 @@ Gooey.
 - `src/control_plane/supervisor.gleam` — top-level `one_for_one` supervisor.
 - `src/control_plane/clustering/` — distributed Erlang connectivity to
   registered data-plane nodes (implemented; see below).
-- `src/control_plane/scheduling.gleam` — deploy scheduler and placement
-  engine (placeholder).
+- `src/control_plane/scheduling.gleam` + `src/control_plane/scheduling/` —
+  deploy scheduler and placement engine (implemented; see below). Not yet
+  wired into a deploy flow - nothing calls `request_placement` yet (no
+  cold-deploy-flow task has landed).
 - `src/control_plane/build.gleam` — placeholder actor giving the
   supervision tree a home for build orchestration once a caller for it
   exists (see below).
@@ -58,6 +60,11 @@ supervision tree a stable shape before real behaviour lands.
   `docker run` invocation (and the real failures each one traces to),
   artifact naming, and the real end-to-end verification that runs it in
   a clean Erlang-only container.
+- [`docs/deploy-scheduling.md`](docs/deploy-scheduling.md) — the deploy
+  scheduler and placement engine: the pure placement algorithm, why it's
+  wrapped in an actor (concurrent reservation, not just decision-making),
+  and the deliberately open integration seam for feeding it real node
+  capacity.
 
 ## Persistence layer
 
