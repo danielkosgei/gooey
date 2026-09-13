@@ -157,6 +157,72 @@ LRU-by-age cleanup) and cross-node sharing (see "storage is local disk"
 above - a shared/synced cache across control-plane hosts is future work, not
 this task's).
 
+## Compile diagnostics
+
+`compile_diagnostics.gleam` turns a build's combined output into a structured
+`List(Diagnostic)` - `{severity, title, file, line, column, message}` for a
+diagnostic gleam pinned to a location, or `{severity, title, message}` for one
+it didn't (a broken `gleam.toml`, a missing Hex dependency, an Erlang module
+name collision) - instead of leaving a CLI or web UI to grep the raw log.
+`orchestrate.build_and_publish` calls `compile_diagnostics.diagnose` (on
+failure) or `.diagnose_sandbox_error` (success) right after the sandboxed
+build returns, and uploads the result as JSON to the sibling storage key
+`logs/<app_id>/<release_id>.diagnostics.json` - deliberately derivable from
+`build_log_ref` by suffix alone, not a new `Release` column, since nothing
+downstream consumes it yet (the CLI and web-UI tasks this feeds into are both
+still Backlog/Unassigned - locking the schema down now is the point, not
+building their consumers). That upload is best-effort: the raw log (uploaded
+first, unconditionally) remains the actual escape hatch this task's own brief
+calls for, so a structured-diagnostics upload failure never turns an
+otherwise-successful or already-correctly-failed build into a different kind
+of failure over what's purely a UX improvement.
+
+**Why a text parser, not gleam's own JSON output**: checked first, per this
+task's own brief - neither `gleam build --help` nor `gleam export --help`
+exposes a machine-readable flag on the pinned v1.18.1 compiler. Only `gleam
+lsp` speaks structured JSON-RPC, and that's a persistent editor protocol
+(initialize, open a document, wait for a `publishDiagnostics` notification,
+shut down) - not worth driving for a one-shot sandboxed build. The parser
+that resulted is a line-by-line scanner, not one regex, because a type
+error's message is a separate paragraph below the caret line while a syntax
+error's explanation is appended directly after the caret on the *same*
+line - two genuinely different shapes in gleam's own output, confirmed
+directly rather than assumed.
+
+**Why the merged stdout+stderr from `shell.run` isn't a problem here**:
+`shell.gleam` deliberately merges the two streams in terminal order (see that
+module's own doc comment) for every caller, `docker`/`mc` alike. Verified
+directly against gleam 1.18.1 that this loses nothing for diagnostic parsing
+specifically: `gleam build` and `gleam export erlang-shipment` both write
+100% of diagnostic *and* progress output to stderr, across every category
+below, on both success and failure - stdout only ever carries the final
+"Your Erlang shipment has been generated..." success banner, never a
+diagnostic. Splitting the shared shell-invocation FFI's stream capture (used
+by every `shell.run` caller, not just this one) would have been a much more
+invasive change for no actual gain in this specific, verified case.
+
+**Compiler crashes aren't compile errors**: a real crash/timeout/OOM
+produces output with no `error:`/`warning:` title line anywhere, so `parse`
+alone would return an empty list - indistinguishable from a genuinely clean
+build. `diagnose(exit_code, output)` is the actual entry point real callers
+use precisely to avoid that: a non-zero exit code paired with zero parsed
+diagnostic blocks becomes `ToolingFailure(raw_output)`, its own distinct
+outcome carrying only the raw text (nothing else honest to show), rather than
+either silently reporting "no errors" or fabricating a diagnostic that was
+never there.
+
+**Verified two ways** (`test/control_plane/build/compile_diagnostics_test.gleam`
+and its `_real_compiler_test.gleam` companion): fast unit tests assert exact
+structured output against gleam 1.18.1's real diagnostic text (type
+mismatch, missing import producing *two* blocks from one run, syntax error,
+clean build, warnings-only build, a broken-`gleam.toml` case proving
+`Unlocated` isn't a parser failure, and a synthetic crash-shaped input
+proving `ToolingFailure` triggers correctly) - captured once, replayed fast.
+The companion file re-derives the same categories by actually invoking the
+host's own pinned `gleam build` against fixtures generated on disk, so a
+future gleam upgrade that silently changes the real output format is caught
+even if the captured-text constants go stale.
+
 ## Where things live
 
 - `build/shell.gleam` + `control_plane_build_shell_ffi.erl` - thin wrapper
@@ -167,6 +233,8 @@ this task's).
 - `build/sandbox.gleam` - runs the Docker sandbox (see "Sandbox hardening").
 - `build/hex_cache.gleam` - the dependency/artifact cache in front of it
   (see "Dependency caching").
+- `build/compile_diagnostics.gleam` - structures a build's raw output into
+  `Diagnostic`s (see "Compile diagnostics").
 - `build/artifact_storage.gleam` - S3-compatible object storage via the `mc`
   CLI (works against Garage, MinIO, or real S3 - anything `mc alias set`
   accepts) rather than a hand-rolled SigV4 client. `config_from_env` reads
@@ -229,10 +297,6 @@ round-trip, not one long-lived transaction.
 
 ## Known gaps, left as explicit follow-ups (not solved here)
 
-- **Compile-error parsing.** Deliberately not attempted - a `Failed` build's
-  log is uploaded and retrievable via `build_log_ref` as raw text, exactly as
-  `gleam export` produced it. Turning that into structured, actionable error
-  output is its own separate task.
 - **Missing BusyBox applets in the deploy-target rootfs** (found via a
   real bare-metal boot during a *different* task's verification, not this
   one) - **fixed**: `image-pipeline/rootfs/build-rootfs.sh` now also
