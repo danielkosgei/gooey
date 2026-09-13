@@ -4,10 +4,12 @@ on:
   push:
     paths:
       - "control-plane/**"
+      - "node-agent/**"
       - ".github/workflows/control-plane.yml"
   pull_request:
     paths:
       - "control-plane/**"
+      - "node-agent/**"
       - ".github/workflows/control-plane.yml"
 
 jobs:
@@ -84,5 +86,30 @@ jobs:
           chmod +x /usr/local/bin/mc
           mc --version
 
+      # deploy_test.gleam / deploy/node_agent_client_test.gleam run the
+      # real cold-deploy pipeline against a real node-agent binary - no
+      # /dev/kvm on this runner, so it talks to a stand-in for
+      # Firecracker's own API instead (node-agent/test-harness/, the
+      # same technique the node-agent task's own verification used).
+      # See control-plane/docs/cold-deploy.md's "Verification" section.
+      - name: Build and start the node-agent test harness
+        run: |
+          docker build -t node-agent-test -f node-agent/test-harness/Dockerfile node-agent
+          docker run -d --name node-agent-test --cap-add=NET_ADMIN --device=/dev/net/tun \
+            -p 17777:7777 node-agent-test
+        working-directory: ${{ github.workspace }}
+      - name: Wait for the node-agent test harness to be ready
+        run: |
+          for _ in $(seq 1 30); do
+            curl -sf http://localhost:17777/healthz && exit 0
+            sleep 1
+          done
+          echo "node-agent test harness never became healthy" >&2
+          docker logs node-agent-test
+          exit 1
+
       - run: gleam test
+        env:
+          NODE_AGENT_TEST_HOST: 127.0.0.1
+          NODE_AGENT_TEST_PORT: "17777"
       - run: gleam format --check src test

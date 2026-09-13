@@ -12,9 +12,13 @@ Gooey.
 - `src/control_plane/clustering/` — distributed Erlang connectivity to
   registered data-plane nodes (implemented; see below).
 - `src/control_plane/scheduling.gleam` + `src/control_plane/scheduling/` —
-  deploy scheduler and placement engine (implemented; see below). Not yet
-  wired into a deploy flow - nothing calls `request_placement` yet (no
-  cold-deploy-flow task has landed).
+  deploy scheduler and placement engine (implemented; see below). Wired
+  into the cold-deploy flow below - `deploy.deploy_cold` calls
+  `request_placement` before provisioning anything.
+- `src/control_plane/deploy.gleam` + `src/control_plane/deploy/` — the
+  standard (cold) deploy flow: artifact retrieval, scheduler-driven node
+  selection, node-agent provisioning, health-check gating, and cutover
+  (implemented; see below).
 - `src/control_plane/build.gleam` — placeholder actor giving the
   supervision tree a home for build orchestration once a caller for it
   exists (see below).
@@ -65,6 +69,11 @@ supervision tree a stable shape before real behaviour lands.
   wrapped in an actor (concurrent reservation, not just decision-making),
   and the deliberately open integration seam for feeding it real node
   capacity.
+- [`docs/cold-deploy.md`](docs/cold-deploy.md) — the standard (cold) deploy
+  flow: why it talks to node-agent over plain HTTP (not distributed
+  Erlang, despite the task brief's own assumption), the per-release rootfs
+  image build, health-check gating's real limits, and cutover/rollback
+  semantics.
 
 ## Persistence layer
 
@@ -81,11 +90,14 @@ from plain `.sql` files, executed over [pog](https://hexdocs.pm/pog/).
   by hand. Regenerate with `gleam run -m squirrel` after adding/changing a
   query or a migration; `gleam run -m squirrel check` (also run in CI)
   fails if it's stale.
-- `src/control_plane/persistence/{organizations,projects,applications,regions,releases,nodes}.gleam`
+- `src/control_plane/persistence/{organizations,projects,applications,regions,releases,nodes,placements,instances}.gleam`
   — hand-written typed wrappers around the generated queries, using the
   opaque ID types from `ids.gleam` instead of raw UUIDs and the
   `PersistenceError` type from `error.gleam` (unique/foreign-key/not-null
   violations, not found, ...) instead of raw `pog.QueryError`.
+  `placements`/`instances` wrap tables that existed since the initial
+  migration but had no Gleam caller until the cold-deploy-flow task - see
+  `docs/cold-deploy.md`.
 - `src/control_plane/persistence/db.gleam` — connection pool config, read
   from `DATABASE_URL` (and optionally `DATABASE_POOL_SIZE`).
 
@@ -190,6 +202,51 @@ docker compose up -d postgres garage
 export $(cat .garage-credentials | grep -v '^#' | xargs)
 docker build -t gooey-build-sandbox:latest -f build-sandbox/Dockerfile build-sandbox/
 export DATABASE_URL=postgres://gooey:gooey@localhost:5433/gooey
+gleam test
+```
+
+## Cold deploy flow
+
+Wires build artifact retrieval, scheduler-driven node selection, node-agent
+provisioning, health-check gating, and cutover into `deploy.deploy_cold`.
+See [`docs/cold-deploy.md`](docs/cold-deploy.md) for the full pipeline, the
+two places the task brief's own assumptions didn't match what node-agent
+and image-pipeline actually built, and the real, documented limits of
+health-check gating and the scheduler capacity resync.
+
+- `src/control_plane/deploy.gleam` — the pipeline itself.
+- `src/control_plane/deploy/node_agent_client.gleam` — HTTP client to
+  node-agent's own local API (`POST /vms`, `GET /vms/:id`, ...) - plain
+  HTTP, not distributed Erlang (node-agent never joins the BEAM cluster).
+- `src/control_plane/deploy/rootfs_builder.gleam` — the injectable
+  per-release rootfs image build step (wraps `image-pipeline/rootfs/
+  build-rootfs.sh`).
+
+### Local setup and testing against a real node-agent
+
+Needs Docker, Postgres, and Garage (see above), plus a running node-agent
+to provision against. `firecracker`/KVM itself isn't available in most dev
+environments, so tests run against the real `node-agent` binary pointed at
+a small stand-in for Firecracker's own API instead
+(`../node-agent/test-harness/`) - the same technique the node-agent task's
+own verification used (see `docs/cold-deploy.md`'s "Verification" section):
+
+```sh
+docker compose up -d postgres garage
+./scripts/init-garage.sh                                       # one-time
+export $(cat .garage-credentials | grep -v '^#' | xargs)
+export DATABASE_URL=postgres://gooey:gooey@localhost:5433/gooey
+
+# Build and run a node-agent test container against a fake Firecracker API
+# stand-in (see ../node-agent/test-harness/Dockerfile) - stages a dummy
+# kernel/rootfs/erts image at /var/lib/gooey/test-images/dummy for the
+# test fixtures to reference.
+docker build -t node-agent-test -f ../node-agent/test-harness/Dockerfile ../node-agent
+docker run -d --name node-agent-test --cap-add=NET_ADMIN --device=/dev/net/tun \
+  -p 17777:7777 node-agent-test
+export NODE_AGENT_TEST_HOST=127.0.0.1
+export NODE_AGENT_TEST_PORT=17777
+
 gleam test
 ```
 

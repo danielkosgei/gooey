@@ -6,6 +6,7 @@ import control_plane/persistence/nodes.{type Node}
 import control_plane/persistence/organizations
 import control_plane/persistence/projects
 import control_plane/persistence/regions.{type Region}
+import control_plane/persistence/releases.{type Release}
 import pog
 import youid/uuid
 
@@ -56,4 +57,14 @@ pub fn node(
       51_820,
     )
   node
+}
+
+/// A `Built` release for `app` - what a `Placement`/`Instance` foreign
+/// key needs to point at, and what `deploy.deploy_cold` itself refuses
+/// to deploy anything else (see `deploy.gleam`'s `ReleaseNotBuilt`).
+pub fn release(db: pog.Connection, app: Application) -> Release {
+  let assert Ok(release) =
+    releases.create(db, app.id, "pending", releases.Cold, uuid.v4())
+  let assert Ok(built) = releases.update_status(db, release.id, releases.Built)
+  built
 }

@@ -30,6 +30,14 @@ pub type ReleaseId {
   ReleaseId(uuid: Uuid)
 }
 
+pub type PlacementId {
+  PlacementId(uuid: Uuid)
+}
+
+pub type InstanceId {
+  InstanceId(uuid: Uuid)
+}
+
 pub fn org_id_to_string(id: OrgId) -> String {
   uuid.to_string(id.uuid)
 }
@@ -51,5 +59,13 @@ pub fn node_id_to_string(id: NodeId) -> String {
 }
 
 pub fn release_id_to_string(id: ReleaseId) -> String {
+  uuid.to_string(id.uuid)
+}
+
+pub fn placement_id_to_string(id: PlacementId) -> String {
+  uuid.to_string(id.uuid)
+}
+
+pub fn instance_id_to_string(id: InstanceId) -> String {
   uuid.to_string(id.uuid)
 }

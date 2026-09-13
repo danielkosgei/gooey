@@ -91,6 +91,53 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.execute(db)
 }
 
+/// A row you get from running the `count_active_instances_by_node` query
+/// defined in `./src/control_plane/persistence/sql/count_active_instances_by_node.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CountActiveInstancesByNodeRow {
+  CountActiveInstancesByNodeRow(node_id: Uuid, active_count: Int)
+}
+
+/// Fleet-wide active (starting or running - anything actually consuming
+/// a node's capacity right now) instance counts, grouped by node - one
+/// query for the whole fleet rather than one per node, since this is
+/// what resyncs the scheduler's capacity view before every placement
+/// decision (see control_plane/deploy.gleam). A node with zero active
+/// instances doesn't appear in the result at all - the caller treats a
+/// missing node_id as a count of zero.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn count_active_instances_by_node(
+  db: pog.Connection,
+) -> Result(pog.Returned(CountActiveInstancesByNodeRow), pog.QueryError) {
+  let decoder = {
+    use node_id <- decode.field(0, uuid_decoder())
+    use active_count <- decode.field(1, decode.int)
+    decode.success(CountActiveInstancesByNodeRow(node_id:, active_count:))
+  }
+
+  "-- Fleet-wide active (starting or running - anything actually consuming
+-- a node's capacity right now) instance counts, grouped by node - one
+-- query for the whole fleet rather than one per node, since this is
+-- what resyncs the scheduler's capacity view before every placement
+-- decision (see control_plane/deploy.gleam). A node with zero active
+-- instances doesn't appear in the result at all - the caller treats a
+-- missing node_id as a count of zero.
+select node_id, count(*) as active_count
+from instances
+where status in ('starting', 'running')
+group by node_id;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_application` query
 /// defined in `./src/control_plane/persistence/sql/create_application.sql`.
 ///
@@ -233,6 +280,72 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.parameter(pog.text(arg_3))
   |> pog.parameter(release_strategy_encoder(arg_4))
   |> pog.parameter(pog.text(uuid.to_string(arg_5)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `create_instance` query
+/// defined in `./src/control_plane/persistence/sql/create_instance.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateInstanceRow {
+  CreateInstanceRow(
+    id: Uuid,
+    placement_id: Uuid,
+    node_id: Uuid,
+    release_id: Uuid,
+    status: InstanceStatus,
+    started_at: Timestamp,
+  )
+}
+
+/// Records a new instance about to be provisioned - always created at
+/// 'starting' (the column's own default), before the node agent has
+/// even been asked to boot it, so a crash between "chose a node" and
+/// "node agent confirmed the VM is up" still leaves a real, queryable
+/// row rather than losing track of the attempt entirely.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_instance(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Uuid,
+  arg_3: Uuid,
+) -> Result(pog.Returned(CreateInstanceRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, instance_status_decoder())
+    use started_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(CreateInstanceRow(
+      id:,
+      placement_id:,
+      node_id:,
+      release_id:,
+      status:,
+      started_at:,
+    ))
+  }
+
+  "-- Records a new instance about to be provisioned - always created at
+-- 'starting' (the column's own default), before the node agent has
+-- even been asked to boot it, so a crash between \"chose a node\" and
+-- \"node agent confirmed the VM is up\" still leaves a real, queryable
+-- row rather than losing track of the attempt entirely.
+insert into instances (placement_id, node_id, release_id)
+values ($1, $2, $3)
+returning id, placement_id, node_id, release_id, status, started_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_3)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -616,6 +729,60 @@ where id = $1;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `get_instance_by_id` query
+/// defined in `./src/control_plane/persistence/sql/get_instance_by_id.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetInstanceByIdRow {
+  GetInstanceByIdRow(
+    id: Uuid,
+    placement_id: Uuid,
+    node_id: Uuid,
+    release_id: Uuid,
+    status: InstanceStatus,
+    started_at: Timestamp,
+  )
+}
+
+/// Runs the `get_instance_by_id` query
+/// defined in `./src/control_plane/persistence/sql/get_instance_by_id.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_instance_by_id(
+  db: pog.Connection,
+  arg_1: Uuid,
+) -> Result(pog.Returned(GetInstanceByIdRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, instance_status_decoder())
+    use started_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(GetInstanceByIdRow(
+      id:,
+      placement_id:,
+      node_id:,
+      release_id:,
+      status:,
+      started_at:,
+    ))
+  }
+
+  "select id, placement_id, node_id, release_id, status, started_at
+from instances
+where id = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `get_node_by_id` query
 /// defined in `./src/control_plane/persistence/sql/get_node_by_id.sql`.
 ///
@@ -747,6 +914,69 @@ where id = $1;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `get_placement_for_app_region` query
+/// defined in `./src/control_plane/persistence/sql/get_placement_for_app_region.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetPlacementForAppRegionRow {
+  GetPlacementForAppRegionRow(
+    id: Uuid,
+    app_id: Uuid,
+    region_id: Uuid,
+    desired_release_id: Uuid,
+    desired_replica_count: Int,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// The one Placement (if any) an app has in a given region - looked up
+/// before a cold deploy decides whether it's creating a placement's
+/// first instances or replacing an already-running release.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_placement_for_app_region(
+  db: pog.Connection,
+  app_id: Uuid,
+  arg_2: Uuid,
+) -> Result(pog.Returned(GetPlacementForAppRegionRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use app_id <- decode.field(1, uuid_decoder())
+    use region_id <- decode.field(2, uuid_decoder())
+    use desired_release_id <- decode.field(3, uuid_decoder())
+    use desired_replica_count <- decode.field(4, decode.int)
+    use created_at <- decode.field(5, pog.timestamp_decoder())
+    use updated_at <- decode.field(6, pog.timestamp_decoder())
+    decode.success(GetPlacementForAppRegionRow(
+      id:,
+      app_id:,
+      region_id:,
+      desired_release_id:,
+      desired_replica_count:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- The one Placement (if any) an app has in a given region - looked up
+-- before a cold deploy decides whether it's creating a placement's
+-- first instances or replacing an already-running release.
+select id, app_id, region_id, desired_release_id, desired_replica_count, created_at, updated_at
+from placements
+where app_id = $1 and region_id = $2;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(app_id)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -979,6 +1209,65 @@ where decommissioned_at is null
 order by created_at desc;
 "
   |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `list_instances_for_placement` query
+/// defined in `./src/control_plane/persistence/sql/list_instances_for_placement.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListInstancesForPlacementRow {
+  ListInstancesForPlacementRow(
+    id: Uuid,
+    placement_id: Uuid,
+    node_id: Uuid,
+    release_id: Uuid,
+    status: InstanceStatus,
+    started_at: Timestamp,
+  )
+}
+
+/// Every instance ever created under a placement, newest first - what
+/// a cold deploy's cutover step scans to find previously-`running`
+/// instances to drain once the new one takes over.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_instances_for_placement(
+  db: pog.Connection,
+  placement_id: Uuid,
+) -> Result(pog.Returned(ListInstancesForPlacementRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, instance_status_decoder())
+    use started_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(ListInstancesForPlacementRow(
+      id:,
+      placement_id:,
+      node_id:,
+      release_id:,
+      status:,
+      started_at:,
+    ))
+  }
+
+  "-- Every instance ever created under a placement, newest first - what
+-- a cold deploy's cutover step scans to find previously-`running`
+-- instances to drain once the new one takes over.
+select id, placement_id, node_id, release_id, status, started_at
+from instances
+where placement_id = $1
+order by started_at desc;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(placement_id)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -1317,6 +1606,69 @@ returning id, org_id, name, created_at;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `update_instance_status` query
+/// defined in `./src/control_plane/persistence/sql/update_instance_status.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type UpdateInstanceStatusRow {
+  UpdateInstanceStatusRow(
+    id: Uuid,
+    placement_id: Uuid,
+    node_id: Uuid,
+    release_id: Uuid,
+    status: InstanceStatus,
+    started_at: Timestamp,
+  )
+}
+
+/// Transitions one instance's lifecycle status - starting -> running on
+/// a successful health check, starting -> failed on a failed one,
+/// running -> draining on cutover to a newer instance, draining/failed
+/// -> stopped once actually deprovisioned.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn update_instance_status(
+  db: pog.Connection,
+  id: Uuid,
+  status: InstanceStatus,
+) -> Result(pog.Returned(UpdateInstanceStatusRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, instance_status_decoder())
+    use started_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(UpdateInstanceStatusRow(
+      id:,
+      placement_id:,
+      node_id:,
+      release_id:,
+      status:,
+      started_at:,
+    ))
+  }
+
+  "-- Transitions one instance's lifecycle status - starting -> running on
+-- a successful health check, starting -> failed on a failed one,
+-- running -> draining on cutover to a newer instance, draining/failed
+-- -> stopped once actually deprovisioned.
+update instances
+set status = $2
+where id = $1
+returning id, placement_id, node_id, release_id, status, started_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(id)))
+  |> pog.parameter(instance_status_encoder(status))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `update_node_health` query
 /// defined in `./src/control_plane/persistence/sql/update_node_health.sql`.
 ///
@@ -1480,7 +1832,124 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.execute(db)
 }
 
+/// A row you get from running the `upsert_placement` query
+/// defined in `./src/control_plane/persistence/sql/upsert_placement.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type UpsertPlacementRow {
+  UpsertPlacementRow(
+    id: Uuid,
+    app_id: Uuid,
+    region_id: Uuid,
+    desired_release_id: Uuid,
+    desired_replica_count: Int,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Creates an app's placement for a region, or updates its desired
+/// state if one already exists (the `placements_app_id_region_id_key`
+/// unique constraint - see docs/data-model.md §2.7: "an app can have
+/// many Placements, one per region it runs in"). A cold deploy of a
+/// brand-new app creates the row; a cold deploy of a new release for an
+/// app already running in this region just updates desired_release_id/
+/// desired_replica_count in place, matching §1a's own workflow ("set
+/// Placement.desired_release_id" - not create a second Placement row).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn upsert_placement(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Uuid,
+  arg_3: Uuid,
+  arg_4: Int,
+) -> Result(pog.Returned(UpsertPlacementRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use app_id <- decode.field(1, uuid_decoder())
+    use region_id <- decode.field(2, uuid_decoder())
+    use desired_release_id <- decode.field(3, uuid_decoder())
+    use desired_replica_count <- decode.field(4, decode.int)
+    use created_at <- decode.field(5, pog.timestamp_decoder())
+    use updated_at <- decode.field(6, pog.timestamp_decoder())
+    decode.success(UpsertPlacementRow(
+      id:,
+      app_id:,
+      region_id:,
+      desired_release_id:,
+      desired_replica_count:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Creates an app's placement for a region, or updates its desired
+-- state if one already exists (the `placements_app_id_region_id_key`
+-- unique constraint - see docs/data-model.md §2.7: \"an app can have
+-- many Placements, one per region it runs in\"). A cold deploy of a
+-- brand-new app creates the row; a cold deploy of a new release for an
+-- app already running in this region just updates desired_release_id/
+-- desired_replica_count in place, matching §1a's own workflow (\"set
+-- Placement.desired_release_id\" - not create a second Placement row).
+insert into placements (app_id, region_id, desired_release_id, desired_replica_count)
+values ($1, $2, $3, $4)
+on conflict (app_id, region_id) do update
+  set desired_release_id = excluded.desired_release_id,
+      desired_replica_count = excluded.desired_replica_count,
+      updated_at = (now() at time zone 'utc')
+returning id, app_id, region_id, desired_release_id, desired_replica_count, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_3)))
+  |> pog.parameter(pog.int(arg_4))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 // --- Enums -------------------------------------------------------------------
+
+/// Corresponds to the Postgres `instance_status` enum.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type InstanceStatus {
+  Crashed
+  Stopped
+  Draining
+  Running
+  Starting
+}
+
+fn instance_status_decoder() -> decode.Decoder(InstanceStatus) {
+  use instance_status <- decode.then(decode.string)
+  case instance_status {
+    "crashed" -> decode.success(Crashed)
+    "stopped" -> decode.success(Stopped)
+    "draining" -> decode.success(Draining)
+    "running" -> decode.success(Running)
+    "starting" -> decode.success(Starting)
+    _ -> decode.failure(Crashed, "InstanceStatus")
+  }
+}
+
+fn instance_status_encoder(instance_status) -> pog.Value {
+  case instance_status {
+    Crashed -> "crashed"
+    Stopped -> "stopped"
+    Draining -> "draining"
+    Running -> "running"
+    Starting -> "starting"
+  }
+  |> pog.text
+}
 
 /// Corresponds to the Postgres `node_health_status` enum.
 ///
