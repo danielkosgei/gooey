@@ -259,7 +259,7 @@ bytes for every deployed app - same OTP build, same trimmed app set,
 nothing app-specific about it at all - so duplicating it into every
 single deployment's own image multiplies real storage and distribution
 cost by however many apps get deployed, for zero benefit. Ten deployed
-apps under the old design meant ten near-identical ~75MB images (one
+apps under the old design meant ten near-identical ~63MB images (one
 node caching all ten, or one app landing on ten different nodes, both
 pay this cost); the runtime bytes inside them are byte-for-byte
 identical every time.
@@ -313,8 +313,8 @@ This is a real cross-component change, not just an image-pipeline one:
 
 | Image | What's in it | Cached/fetched | Measured size |
 |---|---|---|---|
-| `rootfs.ext4` | init + busybox + one release | once per deployment | back near the original per-deployment target |
-| `erts-drive.ext4` | the Erlang/OTP runtime + vendored glibc closure | once per node, shared by every app on it | ~61MB |
+| `rootfs.ext4` | init + busybox + one release + the vendored glibc closure (can't move to the shared drive - see below) | once per deployment | 19 MB |
+| `erts-drive.ext4` | the Erlang/OTP runtime tree alone | once per node, shared by every app on it | 52 MB |
 
 ## 3. Reproducibility: what's pinned and where
 
@@ -343,29 +343,38 @@ a hunt through the Dockerfiles.
   floor) rather than a fixed generous size, so the checks reflect real
   footprint.
 
+  All numbers below are from CI's own build (`build-and-verify` in
+  `.github/workflows/image-pipeline.yml`) against a clean
+  `gleam export erlang-shipment` of control-plane, not a locally
+  reproduced one - an earlier version of this doc cited numbers from a
+  local rebuild whose `control-plane/build/` directory turned out to
+  carry stray packages (`eex`/`elixir`/`mix`) left over from unrelated
+  local experimentation, inflating the release - and by extension every
+  image below - above what a real, from-scratch export actually
+  produces. Corrected here, sourced directly from CI's own logs.
+
   **Before the split** (bundling the whole runtime straight into
   `rootfs.ext4` - what the first version of §2d's ERTS-bundling work
-  did): a real build against control-plane's own `erlang-shipment`
-  release measured 75MB total staged content, forcing the size target
-  up from the original <50MB to <100MB just to keep CI green (the
-  original 50MB was set before anyone knew a real ERTS had to be
+  did): a real CI build measured 44MB staged content, forcing the size
+  target up from the original <50MB to <100MB just to keep CI green
+  (the original 50MB was set before anyone knew a real ERTS had to be
   bundled at all). Breakdown at the time:
 
   | Component | Size |
   |---|---|
   | Erlang/OTP runtime (kernel/stdlib/sasl/crypto/asn1/public_key/ssl, trimmed - see §2d) | 37 MB |
-  | Vendored glibc closure (libc/libm/libgcc_s/libstdc++/libz/ld-linux) | 5.3 MB |
-  | control-plane's real release (its own + 23 transitive deps' compiled `.beam`) | 13 MB |
+  | Vendored glibc closure (libc/libm/libgcc_s/libstdc++/libz/ld-linux, 6 files) | 5.3 MB |
   | BusyBox (production exposure: `sh` + `dirname`) + init | 2.7 MB |
-  | **rootfs.ext4** (all of the above, one image, staged content + ext4 overhead) | **75 MB** |
+  | control-plane's real, clean release (its own + 19 real Hex dependencies' compiled `.beam`) | well under 1 MB |
+  | **rootfs.ext4** (all of the above, one image, staged content + ext4 overhead) | **63 MB** |
 
   **After the split** (§2e - the runtime moves to its own
   `erts-drive.ext4`, shared across every VM on a node instead of
-  duplicated per deployment): the same real build now measures:
+  duplicated per deployment): the same real CI build now measures:
 
   | Image | What's in it | Real measured size |
   |---|---|---|
-  | `rootfs.ext4` | init + busybox + control-plane's release + the ~5MB vendored glibc closure (stays per-deployment - see §2e for why it can't move) | **31 MB** (18 MB staged content) |
+  | `rootfs.ext4` | init + busybox + control-plane's release + the ~5MB vendored glibc closure (stays per-deployment - see §2e for why it can't move) | **19 MB** (9 MB staged content) |
   | `erts-drive.ext4` | the Erlang/OTP runtime tree alone | **52 MB** (35 MB staged content) |
 
   `rootfs.ext4` is now back well within a <50MB per-deployment budget
@@ -376,7 +385,9 @@ a hunt through the Dockerfiles.
   the measured 52MB), but it's fetched and cached exactly *once per
   node* (§2e), not once per deployment - the real, node-wide storage
   cost of the runtime is one 52MB image, not `N × 52MB` for `N`
-  deployed apps.
+  deployed apps. For `N=10` deployed apps: `630MB` before the split
+  (`10 × 63MB`) vs `52MB + 10 × 19MB ≈ 242MB` after - a ~62% reduction,
+  growing with every additional app.
 
   The floor here - kernel+stdlib+crypto+erts alone, the minimum for
   *any* release that needs crypto (gleam_crypto, a real control-plane
@@ -668,7 +679,7 @@ runs - `sh /release/entrypoint.sh run` with
 `PATH=/bin:/sbin:/erlang/bin` - inside a `chroot` of that extracted
 tree. Confirmed via `/proc/<pid>/cmdline` on the resulting process:
 `erts-17.0.6/bin/beam.smp` actually started, with the real, full `-pa`
-path listing all 23 of control-plane's compiled dependencies
+path listing every one of control-plane's compiled dependencies
 (`gleam_crypto`, `pog`, `pgo`, etc.) plus `gooey` itself, evaluating
 `gooey@@main:run(gooey)` - and stayed running (not crash-looping) with
 no database reachable inside the chroot, consistent with the release

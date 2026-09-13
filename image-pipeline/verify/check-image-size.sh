@@ -21,22 +21,23 @@ default_limit_mib() {
   case "$(basename "$1")" in
     rootfs.ext4|rootfs-debug.ext4)
       # Back near this pipeline's original <50MB per-deployment target -
-      # realistic again now that the ~40MB Erlang/OTP runtime lives in
+      # realistic again now that the ~37MB Erlang/OTP runtime lives in
       # its own shared erts-drive.ext4 instead of being duplicated into
       # every single deployment's own image (see ../docs/design.md §2e).
-      # A real build against control-plane's own erlang-shipment release
-      # (13MB) measured well under this - real headroom for a bigger
-      # customer release, not a number picked to just barely pass.
+      # A real CI build against control-plane's own clean
+      # erlang-shipment release measured 19 MiB - real headroom for a
+      # bigger customer release, not a number picked to just barely
+      # pass.
       echo 50
       ;;
     erts-drive.ext4)
-      # Measured ~61MB (42MB runtime+libs content + ext4 metadata
-      # overhead - see erlang/build.sh's own output and
-      # ../docs/design.md §4/§2e). This image is fetched/cached once per
-      # node (node-agent's image cache is already sha256-content-
-      # addressed - see node-agent/src/image_cache.rs), not once per
-      # deployment, so its own budget is intentionally separate from -
-      # and can be more generous than - rootfs.ext4's.
+      # Measured 52 MiB (35 MiB runtime content + ext4 metadata overhead
+      # - see erlang/build.sh's own output and ../docs/design.md §4/§2e).
+      # This image is fetched/cached once per node (node-agent's image
+      # cache is already sha256-content-addressed - see
+      # node-agent/src/image_cache.rs), not once per deployment, so its
+      # own budget is intentionally separate from - and can be more
+      # generous than - rootfs.ext4's.
       echo 80
       ;;
     *)
