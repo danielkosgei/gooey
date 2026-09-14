@@ -151,6 +151,25 @@ the changed-`gleam.toml` rebuild must **not** hit the now-stale cache entry.
 In practice a full artifacts-layer hit is far more than 50% faster, since it
 skips the entire Docker container lifecycle, not just compilation.
 
+**On an occasional checksum-mismatch failure, don't assume a regression
+first**: this was investigated directly after a real local failure (every
+`.beam` checksum differing, `.app`/`.hrl`/entrypoint files unaffected) -
+`restore`'s own implementation is a plain `simplifile.copy_directory` from
+the cache entry (see `hex_cache.gleam`), so a genuine cache hit cannot
+legitimately produce different bytes than what was stored; a real
+regression here would be a strong, structural finding, not a coincidence.
+Six independent clean runs in a real Linux/Docker environment (matching
+CI's own toolchain, pinned by digest) all produced byte-identical output
+with no code changes in between, and a `.beam`'s own debug info was
+confirmed (via `beam_lib:chunks(..., [abstract_code])`) to carry no
+embedded timestamp, with its embedded source path always normalizing to
+the sandbox's fixed `/workspace` mount point regardless of the host
+temp-dir name - the specific mechanism a first read of this failure
+suggests doesn't actually apply here. The one real local failure observed
+happened during unusually heavy concurrent Docker/WSL2 host load; treat a
+recurrence as environment noise unless it reproduces on a quiet host or in
+real CI.
+
 **Not implemented (explicit v1 scope, not an oversight)**: cache eviction/GC
 (the cache grows unbounded - a follow-up should add LRU-by-size or
 LRU-by-age cleanup) and cross-node sharing (see "storage is local disk"
