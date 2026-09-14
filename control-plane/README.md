@@ -22,9 +22,15 @@ Gooey.
 - `src/control_plane/hotupgrade.gleam` + `src/control_plane/hotupgrade/` —
   release-to-release code diffing for hot upgrades: `.appup`/`relup`
   generation and a report naming anything that can't be safely hot-
-  upgraded (implemented; see below). Not yet wired into a deploy flow -
-  that's the separate "hot code upgrade deploy strategy" task, which
-  consumes this module's output.
+  upgraded (implemented; see below).
+- `src/control_plane/hot_upgrade.gleam` — the hot-upgrade deploy strategy
+  itself: packages `hotupgrade.gleam`'s own diff/relup output and drives
+  every running instance of an app/region through a real, in-place
+  `release_handler` code swap (implemented; see below).
+- `priv/guest_agent/gooey_upgrade_agent.erl` — the small, dependency-free
+  Erlang module that actually runs `release_handler` inside a deployed
+  release's own BEAM node, staged into every shipment by
+  `hot_upgrade.stage_guest_agent`.
 - `src/control_plane/build.gleam` — placeholder actor giving the
   supervision tree a home for build orchestration once a caller for it
   exists (see below).
@@ -85,6 +91,13 @@ supervision tree a stable shape before real behaviour lands.
   generation, the two real `systools`/`gleam export erlang-shipment` gaps
   found empirically (no `.rel` file, `.appup` must exist before `relup`
   generation), and why fixtures use plain Erlang instead of Gleam.
+- [`docs/hot-upgrade-deploy.md`](docs/hot-upgrade-deploy.md) — the hot-
+  upgrade deploy strategy: how control-plane reaches a guest VM's own
+  BEAM node at all (node-agent, not control-plane, shares a host with
+  every VM it starts), the guest agent's wire protocol, four real
+  `release_handler` behaviors found only by decompiling its own abstract
+  code, and the real zero-restart/pid-preservation proof this was
+  verified against.
 
 ## Persistence layer
 
@@ -286,6 +299,48 @@ shipment-shaped directories at test time:
 ```sh
 gleam test
 ```
+
+## Hot-upgrade deploy strategy
+
+Packages `hotupgrade.gleam`'s own diff/relup output and drives every
+currently-running instance of an app/region through a real, in-place
+`release_handler` code swap - no VM restart, no process restart for
+anything the appup didn't touch. See
+[`docs/hot-upgrade-deploy.md`](docs/hot-upgrade-deploy.md) for the full
+design, including the reachability problem (node-agent, not control-
+plane, is the only thing that shares a host with a VM it started) and
+four real `release_handler` behaviors found only by decompiling its own
+abstract code.
+
+- `src/control_plane/hot_upgrade.gleam` — orchestration (`deploy_hot`),
+  guest-agent staging (`stage_guest_agent`), and packaging
+  (`package_upgrade`).
+- `src/control_plane/hot_upgrade_ffi.erl` — the one extra FFI call this
+  needed beyond `hotupgrade.gleam`'s own (`systools:make_script/2`).
+- `priv/guest_agent/gooey_upgrade_agent.erl` — runs *inside* a deployed
+  release's own BEAM node; the thing that actually calls
+  `release_handler`.
+- `src/control_plane/persistence/hot_upgrade_attempts.gleam` — per-
+  instance attempt tracking (`pending`/`installed`/`permanent`/`failed`).
+- `src/control_plane/deploy/node_agent_client.gleam`'s `hot_upgrade` —
+  the control-plane -> node-agent HTTP call.
+- `../node-agent/src/hotupgrade.rs` + `POST /vms/:id/hot-upgrade` in
+  `../node-agent/src/api.rs` — the node-agent -> guest TCP relay.
+
+Needs no external services for the core proof - `test/control_plane/
+hot_upgrade_agent_test.gleam` compiles real fixtures and boots a real,
+separate `erl` node as "the guest" at test time (like
+`hotupgrade_test.gleam` above), the same real `release_handler` sequence
+production uses:
+
+```sh
+gleam test
+```
+
+`test/control_plane/hot_upgrade_test.gleam` covers `stage_guest_agent`/
+`package_upgrade` directly (also no external services). Exercising
+`hot_upgrade.deploy_hot` itself needs the same Postgres/Garage/node-agent
+setup as the cold-deploy flow above.
 
 ## Development
 

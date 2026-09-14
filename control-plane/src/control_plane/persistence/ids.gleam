@@ -38,6 +38,10 @@ pub type InstanceId {
   InstanceId(uuid: Uuid)
 }
 
+pub type HotUpgradeAttemptId {
+  HotUpgradeAttemptId(uuid: Uuid)
+}
+
 pub fn org_id_to_string(id: OrgId) -> String {
   uuid.to_string(id.uuid)
 }
@@ -67,5 +71,9 @@ pub fn placement_id_to_string(id: PlacementId) -> String {
 }
 
 pub fn instance_id_to_string(id: InstanceId) -> String {
+  uuid.to_string(id.uuid)
+}
+
+pub fn hot_upgrade_attempt_id_to_string(id: HotUpgradeAttemptId) -> String {
   uuid.to_string(id.uuid)
 }

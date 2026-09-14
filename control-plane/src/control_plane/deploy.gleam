@@ -53,6 +53,7 @@ import control_plane/build/artifact_storage.{type StorageConfig}
 import control_plane/build/tar_ffi
 import control_plane/deploy/node_agent_client.{type Client}
 import control_plane/deploy/rootfs_builder.{type Build}
+import control_plane/hot_upgrade
 import control_plane/persistence/ids.{
   type ApplicationId, type NodeId, type RegionId, type ReleaseId,
 }
@@ -156,6 +157,12 @@ pub type Deps {
     /// way.
     health_check_max_attempts: Int,
     health_check_initial_delay_ms: Int,
+    /// Path to `priv/guest_agent/gooey_upgrade_agent.erl`'s source -
+    /// see `hot_upgrade.stage_guest_agent`, called on every cold
+    /// deploy (not just hot-upgrade ones) so a release is already
+    /// hot-upgrade-ready the moment it's running, rather than only
+    /// apps that happen to go through `hot_upgrade.deploy_hot` first.
+    guest_agent_source: String,
   )
 }
 
@@ -169,6 +176,7 @@ pub type DeployError {
   ReleaseNotFound(reason: String)
   ReleaseNotBuilt(status: releases.ReleaseStatus)
   ArtifactFetchFailed(reason: String)
+  StageGuestAgentFailed(hot_upgrade.StageError)
   RootfsBuildFailed(rootfs_builder.BuildError)
   RootfsUploadFailed(reason: String)
   PlacementFailed(placement.PlacementError)
@@ -250,6 +258,16 @@ fn deploy_after_placement(
   replica_count: Int,
 ) -> Result(DeployOutcome, DeployError) {
   use release_dir <- result.try(fetch_release_artifact(deps.storage, release))
+  let stage_result =
+    hot_upgrade.stage_guest_agent(release_dir, deps.guest_agent_source)
+    |> result.map_error(StageGuestAgentFailed)
+  use Nil <- result.try(case stage_result {
+    Error(err) -> {
+      let _ = simplifile.delete(release_dir)
+      Error(err)
+    }
+    Ok(Nil) -> Ok(Nil)
+  })
   let rootfs_result = build_and_upload_rootfs(deps, release_dir, release_id)
   let _ = simplifile.delete(release_dir)
   use rootfs_ref <- result.try(rootfs_result)

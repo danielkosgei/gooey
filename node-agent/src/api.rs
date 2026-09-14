@@ -8,6 +8,8 @@
 //! this task, not the other way round. See docs/design.md for why this
 //! is HTTP rather than the agent joining distributed Erlang directly.
 
+use crate::hotupgrade;
+use crate::image_cache::{ImageCache, ImageKind};
 use crate::http;
 use crate::vm_manager::{VmConfig, VmError, VmManager, VmStatus};
 use serde::{Deserialize, Serialize};
@@ -15,13 +17,29 @@ use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
-pub fn serve(listener: TcpListener, manager: Arc<VmManager>) -> io::Result<()> {
+/// The guest agent's own fixed listen port - see
+/// `control-plane/priv/guest_agent/gooey_upgrade_agent.erl`'s own
+/// `?PORT`. Fixed, not configurable: every deployed release runs the
+/// exact same guest agent, on the exact same port, inside its own
+/// isolated VM - there's no multi-tenant port collision to avoid the
+/// way there would be for a shared host process.
+const GUEST_AGENT_PORT: u16 = 4499;
+
+const HOT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub fn serve(
+    listener: TcpListener,
+    manager: Arc<VmManager>,
+    image_cache: ImageCache,
+) -> io::Result<()> {
     for stream in listener.incoming() {
         let stream = stream?;
         let manager = Arc::clone(&manager);
+        let image_cache = image_cache.clone();
         thread::spawn(move || {
-            if let Err(e) = handle_connection(stream, &manager) {
+            if let Err(e) = handle_connection(stream, &manager, &image_cache) {
                 eprintln!("node-agent: error handling request: {e}");
             }
         });
@@ -29,9 +47,13 @@ pub fn serve(listener: TcpListener, manager: Arc<VmManager>) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, manager: &VmManager) -> io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    manager: &VmManager,
+    image_cache: &ImageCache,
+) -> io::Result<()> {
     let request = http::read_request(&mut stream)?;
-    let (status, body) = route(&request, manager);
+    let (status, body) = route(&request, manager, image_cache);
     http::write_response(&mut stream, status, &body)
 }
 
@@ -59,11 +81,108 @@ struct ErrorBody {
     error: String,
 }
 
-fn route(request: &http::Request, manager: &VmManager) -> (u16, Vec<u8>) {
+#[derive(Deserialize)]
+struct HotUpgradeApiRequest {
+    release_name: String,
+    current_vsn: String,
+    new_vsn: String,
+    package_source: String,
+    package_sha256: String,
+}
+
+/// `status` is `"permanent"` or `"failed"` - matching
+/// `deploy/node_agent_client.gleam`'s own `decode_hot_upgrade_result`,
+/// which reads any non-`"permanent"` status as a failure with `detail`
+/// as the reason. A well-formed refusal (the guest agent said no, or
+/// this agent couldn't even reach/fetch what it needed to try) is
+/// still a `200` - the HTTP request itself succeeded; what failed is
+/// the *upgrade*, exactly the same "well-formed body describes the
+/// outcome" shape `VmSummary`'s own `Crashed(reason)` already uses.
+#[derive(Serialize)]
+struct HotUpgradeApiResponse {
+    status: String,
+    detail: String,
+}
+
+fn hot_upgrade_vm(
+    vm_id: &str,
+    body: &[u8],
+    manager: &VmManager,
+    image_cache: &ImageCache,
+) -> (u16, Vec<u8>) {
+    let request: HotUpgradeApiRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return error(400, &format!("invalid request body: {e}")),
+    };
+
+    let guest_ip = match manager.guest_ip(vm_id) {
+        Some(ip) => ip,
+        None => return error(404, "no such running VM"),
+    };
+
+    let package_path = match image_cache.ensure_cached(
+        ImageKind::HotUpgradePackage,
+        &request.package_source,
+        &request.package_sha256,
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            return json(
+                200,
+                &HotUpgradeApiResponse {
+                    status: "failed".to_string(),
+                    detail: format!("package fetch failed: {e}"),
+                },
+            );
+        }
+    };
+    let package = match std::fs::read(&package_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return json(
+                200,
+                &HotUpgradeApiResponse {
+                    status: "failed".to_string(),
+                    detail: format!("could not read cached package: {e}"),
+                },
+            );
+        }
+    };
+
+    let upgrade_request = hotupgrade::UpgradeRequest {
+        release_name: &request.release_name,
+        current_vsn: &request.current_vsn,
+        new_vsn: request.new_vsn,
+        package: &package,
+    };
+
+    match hotupgrade::send_upgrade(&guest_ip, GUEST_AGENT_PORT, &upgrade_request, HOT_UPGRADE_TIMEOUT) {
+        Ok(()) => json(
+            200,
+            &HotUpgradeApiResponse {
+                status: "permanent".to_string(),
+                detail: String::new(),
+            },
+        ),
+        Err(e) => json(
+            200,
+            &HotUpgradeApiResponse {
+                status: "failed".to_string(),
+                detail: e.to_string(),
+            },
+        ),
+    }
+}
+
+fn route(request: &http::Request, manager: &VmManager, image_cache: &ImageCache) -> (u16, Vec<u8>) {
     let (path, query) = split_query(&request.path);
 
     match (request.method.as_str(), path) {
         ("GET", "/healthz") => (200, br#"{"ok":true}"#.to_vec()),
+        ("POST", p) if p.starts_with("/vms/") && p.ends_with("/hot-upgrade") => {
+            let vm_id = &p["/vms/".len()..p.len() - "/hot-upgrade".len()];
+            hot_upgrade_vm(vm_id, &request.body, manager, image_cache)
+        }
         ("GET", "/vms") => {
             let vms: Vec<VmSummary> = manager
                 .list()
@@ -165,18 +284,55 @@ fn split_query(path: &str) -> (&str, Option<&str>) {
 mod tests {
     use super::*;
     use crate::vm_manager::test_support::FakeLauncher;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::TcpStream;
 
     fn start_test_server() -> (std::net::SocketAddr, Arc<VmManager>) {
+        let manager = Arc::new(VmManager::new(Arc::new(FakeLauncher::default())));
+        start_test_server_with_manager(manager)
+    }
+
+    fn start_test_server_with_manager(
+        manager: Arc<VmManager>,
+    ) -> (std::net::SocketAddr, Arc<VmManager>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let manager = Arc::new(VmManager::new(Arc::new(FakeLauncher::default())));
         let manager_for_server = Arc::clone(&manager);
+        let image_cache = ImageCache::new(test_cache_dir());
         thread::spawn(move || {
-            serve(listener, manager_for_server).unwrap();
+            serve(listener, manager_for_server, image_cache).unwrap();
         });
         (addr, manager)
+    }
+
+    fn test_cache_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "node-agent-api-test-cache-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ))
+    }
+
+    fn config(vm_id: &str) -> VmConfig {
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            kernel_source: "file:///dev/null".to_string(),
+            kernel_sha256: "unused-in-fake-launcher".to_string(),
+            rootfs_source: "file:///dev/null".to_string(),
+            rootfs_sha256: "unused-in-fake-launcher".to_string(),
+            erts_source: "file:///dev/null".to_string(),
+            erts_sha256: "unused-in-fake-launcher".to_string(),
+            vcpu_count: 1,
+            mem_size_mib: 128,
+        }
+    }
+
+    fn rand_suffix() -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
     }
 
     fn request(
@@ -275,5 +431,100 @@ mod tests {
         let (addr, _manager) = start_test_server();
         let response = request(addr, "POST", "/vms", b"not json");
         assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn hot_upgrade_of_an_unknown_vm_is_404() {
+        let (addr, _manager) = start_test_server();
+        let body = br#"{"release_name":"a","current_vsn":"1","new_vsn":"2","package_source":"file:///dev/null","package_sha256":"x"}"#;
+        let response = request(addr, "POST", "/vms/does-not-exist/hot-upgrade", body);
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn hot_upgrade_relays_the_package_and_reports_the_guest_agents_own_reply() {
+        // A real (fake) guest agent, standing in on the guest agent's
+        // own fixed port - see this module's own `GUEST_AGENT_PORT`.
+        // Only this one test in the whole crate binds it, so no
+        // cross-test port collision under `cargo test`'s default
+        // parallelism.
+        let guest_listener = TcpListener::bind(("127.0.0.1", GUEST_AGENT_PORT)).unwrap();
+        let guest = thread::spawn(move || {
+            let (mut conn, _) = guest_listener.accept().unwrap();
+            // Reads until a quiet gap, not "until a short read" - the
+            // client's header and package bytes can arrive as two
+            // separate TCP reads even on loopback, which made a
+            // short-read-means-done heuristic here genuinely flaky
+            // (found for real, not hypothetical - see hotupgrade.rs's
+            // own `read_until_quiet` for the same fix on that side).
+            conn.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let mut received = Vec::new();
+            loop {
+                match conn.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        if !received.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            conn.write_all(b"OK 1.0.1\n").unwrap();
+            received
+        });
+
+        let launcher = FakeLauncher {
+            binary: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            guest_ip: Some("127.0.0.1".to_string()),
+        };
+        let manager = Arc::new(VmManager::new(Arc::new(launcher)));
+        manager.start_vm(config("vm-hotupgrade-1")).unwrap();
+        let (addr, _manager) = start_test_server_with_manager(manager);
+
+        // The package source is a real `file://` path - `ImageCache`
+        // fetches and verifies it exactly like a boot-time image, the
+        // same real code path production traffic goes through.
+        let package_bytes = b"fake-hot-upgrade-package-bytes";
+        let package_path = test_cache_dir();
+        std::fs::create_dir_all(package_path.parent().unwrap()).unwrap();
+        std::fs::write(&package_path, package_bytes).unwrap();
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(package_bytes);
+            hasher
+                .finalize()
+                .iter()
+                .fold(String::new(), |mut acc, b| {
+                    acc.push_str(&format!("{b:02x}"));
+                    acc
+                })
+        };
+
+        let body = format!(
+            r#"{{"release_name":"myapp","current_vsn":"1.0.0","new_vsn":"1.0.1","package_source":"file://{}","package_sha256":"{}"}}"#,
+            package_path.display(),
+            sha256
+        );
+        let response = request(addr, "POST", "/vms/vm-hotupgrade-1/hot-upgrade", body.as_bytes());
+        assert_eq!(response.status, 200);
+        let response_json: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(response_json["status"], "permanent");
+
+        let received = guest.join().unwrap();
+        let received_str = String::from_utf8_lossy(&received);
+        assert!(received_str.starts_with(&format!(
+            "HOTUPGRADE myapp 1.0.0 1.0.1 {}\n",
+            package_bytes.len()
+        )));
+        assert!(received_str.ends_with("fake-hot-upgrade-package-bytes"));
     }
 }

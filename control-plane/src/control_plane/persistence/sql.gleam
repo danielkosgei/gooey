@@ -284,6 +284,76 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.execute(db)
 }
 
+/// A row you get from running the `create_hot_upgrade_attempt` query
+/// defined in `./src/control_plane/persistence/sql/create_hot_upgrade_attempt.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateHotUpgradeAttemptRow {
+  CreateHotUpgradeAttemptRow(
+    id: Uuid,
+    instance_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    status: HotUpgradeStatus,
+    detail: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Records a hot-upgrade attempt for one instance, always starting at
+/// 'pending' (the table's own column default) - before node-agent is
+/// even asked to relay the package, matching `create_instance.sql`'s
+/// own "the row exists before the remote call" precedent.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_hot_upgrade_attempt(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Uuid,
+  arg_3: Uuid,
+) -> Result(pog.Returned(CreateHotUpgradeAttemptRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
+    use detail <- decode.field(5, decode.optional(decode.string))
+    use created_at <- decode.field(6, pog.timestamp_decoder())
+    use updated_at <- decode.field(7, pog.timestamp_decoder())
+    decode.success(CreateHotUpgradeAttemptRow(
+      id:,
+      instance_id:,
+      from_release_id:,
+      to_release_id:,
+      status:,
+      detail:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Records a hot-upgrade attempt for one instance, always starting at
+-- 'pending' (the table's own column default) - before node-agent is
+-- even asked to relay the package, matching `create_instance.sql`'s
+-- own \"the row exists before the remote call\" precedent.
+insert into hot_upgrade_attempts (instance_id, from_release_id, to_release_id)
+values ($1, $2, $3)
+returning id, instance_id, from_release_id, to_release_id, status, detail, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_3)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_instance` query
 /// defined in `./src/control_plane/persistence/sql/create_instance.sql`.
 ///
@@ -1213,6 +1283,73 @@ order by created_at desc;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_hot_upgrade_attempts_for_instance` query
+/// defined in `./src/control_plane/persistence/sql/list_hot_upgrade_attempts_for_instance.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListHotUpgradeAttemptsForInstanceRow {
+  ListHotUpgradeAttemptsForInstanceRow(
+    id: Uuid,
+    instance_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    status: HotUpgradeStatus,
+    detail: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Every hot-upgrade attempt ever recorded for one instance, most
+/// recent first - a failed attempt followed by a retry (or a cold-
+/// deploy fallback) both leave their own row rather than overwriting
+/// what happened before (see the migration's own comment).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_hot_upgrade_attempts_for_instance(
+  db: pog.Connection,
+  instance_id: Uuid,
+) -> Result(pog.Returned(ListHotUpgradeAttemptsForInstanceRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
+    use detail <- decode.field(5, decode.optional(decode.string))
+    use created_at <- decode.field(6, pog.timestamp_decoder())
+    use updated_at <- decode.field(7, pog.timestamp_decoder())
+    decode.success(ListHotUpgradeAttemptsForInstanceRow(
+      id:,
+      instance_id:,
+      from_release_id:,
+      to_release_id:,
+      status:,
+      detail:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Every hot-upgrade attempt ever recorded for one instance, most
+-- recent first - a failed attempt followed by a retry (or a cold-
+-- deploy fallback) both leave their own row rather than overwriting
+-- what happened before (see the migration's own comment).
+select id, instance_id, from_release_id, to_release_id, status, detail, created_at, updated_at
+from hot_upgrade_attempts
+where instance_id = $1
+order by created_at desc;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(instance_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_instances_for_placement` query
 /// defined in `./src/control_plane/persistence/sql/list_instances_for_placement.sql`.
 ///
@@ -1606,6 +1743,148 @@ returning id, org_id, name, created_at;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `update_hot_upgrade_attempt_status` query
+/// defined in `./src/control_plane/persistence/sql/update_hot_upgrade_attempt_status.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type UpdateHotUpgradeAttemptStatusRow {
+  UpdateHotUpgradeAttemptStatusRow(
+    id: Uuid,
+    instance_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    status: HotUpgradeStatus,
+    detail: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Transitions one attempt's status - pending -> installed on a
+/// successful `install_release`, installed -> permanent on a successful
+/// `make_permanent`, pending/installed -> failed on any error along the
+/// way (`detail` carries node-agent's/the guest agent's own reason
+/// text, `None` when there's nothing more specific than the status
+/// itself to say).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn update_hot_upgrade_attempt_status(
+  db: pog.Connection,
+  id: Uuid,
+  arg_2: HotUpgradeStatus,
+  arg_3: String,
+) -> Result(pog.Returned(UpdateHotUpgradeAttemptStatusRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
+    use detail <- decode.field(5, decode.optional(decode.string))
+    use created_at <- decode.field(6, pog.timestamp_decoder())
+    use updated_at <- decode.field(7, pog.timestamp_decoder())
+    decode.success(UpdateHotUpgradeAttemptStatusRow(
+      id:,
+      instance_id:,
+      from_release_id:,
+      to_release_id:,
+      status:,
+      detail:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Transitions one attempt's status - pending -> installed on a
+-- successful `install_release`, installed -> permanent on a successful
+-- `make_permanent`, pending/installed -> failed on any error along the
+-- way (`detail` carries node-agent's/the guest agent's own reason
+-- text, `None` when there's nothing more specific than the status
+-- itself to say).
+update hot_upgrade_attempts
+set status = $2, detail = $3, updated_at = (now() at time zone 'utc')
+where id = $1
+returning id, instance_id, from_release_id, to_release_id, status, detail, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(id)))
+  |> pog.parameter(hot_upgrade_status_encoder(arg_2))
+  |> pog.parameter(pog.text(arg_3))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `update_instance_release` query
+/// defined in `./src/control_plane/persistence/sql/update_instance_release.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type UpdateInstanceReleaseRow {
+  UpdateInstanceReleaseRow(
+    id: Uuid,
+    placement_id: Uuid,
+    node_id: Uuid,
+    release_id: Uuid,
+    status: InstanceStatus,
+    started_at: Timestamp,
+  )
+}
+
+/// Repoints a running instance at the release it's actually running -
+/// called once a hot upgrade reaches 'permanent': unlike a cold deploy
+/// (a brand-new `Instance` row per release), a hot upgrade keeps the
+/// same instance/pid/process alive and just changes what code it's
+/// running, so this is the only place `instances.release_id` is ever
+/// updated in place rather than being fixed at `create_instance` time.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn update_instance_release(
+  db: pog.Connection,
+  id: Uuid,
+  release_id: Uuid,
+) -> Result(pog.Returned(UpdateInstanceReleaseRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, instance_status_decoder())
+    use started_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(UpdateInstanceReleaseRow(
+      id:,
+      placement_id:,
+      node_id:,
+      release_id:,
+      status:,
+      started_at:,
+    ))
+  }
+
+  "-- Repoints a running instance at the release it's actually running -
+-- called once a hot upgrade reaches 'permanent': unlike a cold deploy
+-- (a brand-new `Instance` row per release), a hot upgrade keeps the
+-- same instance/pid/process alive and just changes what code it's
+-- running, so this is the only place `instances.release_id` is ever
+-- updated in place rather than being fixed at `create_instance` time.
+update instances
+set release_id = $2
+where id = $1
+returning id, placement_id, node_id, release_id, status, started_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(id)))
+  |> pog.parameter(pog.text(uuid.to_string(release_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `update_instance_status` query
 /// defined in `./src/control_plane/persistence/sql/update_instance_status.sql`.
 ///
@@ -1914,6 +2193,39 @@ returning id, app_id, region_id, desired_release_id, desired_replica_count, crea
 }
 
 // --- Enums -------------------------------------------------------------------
+
+/// Corresponds to the Postgres `hot_upgrade_status` enum.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type HotUpgradeStatus {
+  Errored
+  Permanent
+  Installed
+  Queued
+}
+
+fn hot_upgrade_status_decoder() -> decode.Decoder(HotUpgradeStatus) {
+  use hot_upgrade_status <- decode.then(decode.string)
+  case hot_upgrade_status {
+    "errored" -> decode.success(Errored)
+    "permanent" -> decode.success(Permanent)
+    "installed" -> decode.success(Installed)
+    "queued" -> decode.success(Queued)
+    _ -> decode.failure(Errored, "HotUpgradeStatus")
+  }
+}
+
+fn hot_upgrade_status_encoder(hot_upgrade_status) -> pog.Value {
+  case hot_upgrade_status {
+    Errored -> "errored"
+    Permanent -> "permanent"
+    Installed -> "installed"
+    Queued -> "queued"
+  }
+  |> pog.text
+}
 
 /// Corresponds to the Postgres `instance_status` enum.
 ///

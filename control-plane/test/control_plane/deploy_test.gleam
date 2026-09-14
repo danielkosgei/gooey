@@ -190,6 +190,7 @@ pub fn a_provisioning_failure_rolls_back_without_a_partial_deploy_test() {
       node_agent_client: fn(_node) { node_agent_client.client("127.0.0.1", 1) },
       health_check_max_attempts: 2,
       health_check_initial_delay_ms: 10,
+      guest_agent_source: "priv/guest_agent/gooey_upgrade_agent.erl",
     )
 
   let assert Error(deploy.ProvisioningFailed(_, _)) =
@@ -224,10 +225,15 @@ fn built_release_with_artifact(
 ) -> releases.Release {
   let staging_dir = "/tmp/gooey-deploy-test-release-" <> uuid.v4_string()
   let assert Ok(Nil) = simplifile.create_directory_all(staging_dir)
+  // Shaped like a real `gleam export erlang-shipment` entrypoint.sh
+  // (see control-plane/build/erlang-shipment/entrypoint.sh) - just
+  // enough that `hot_upgrade.stage_guest_agent`'s own `-eval` patch
+  // (called by every `deploy_cold`, not just hot-upgrade ones) has a
+  // real line to find, matching what a real deploy actually hands it.
   let assert Ok(Nil) =
     simplifile.write(
       staging_dir <> "/entrypoint.sh",
-      "#!/bin/sh\necho hello from the deploy smoke test\n",
+      "#!/bin/sh\nset -eu\nBASE=$(dirname \"$0\")\nexec erl -pa \"$BASE\"/*/ebin -eval \"testapp@@main:run(testapp)\" -noshell -extra \"$@\"\n",
     )
 
   let tarball_path = staging_dir <> ".tar.gz"
@@ -299,6 +305,7 @@ fn test_deps(db: pog.Connection) -> deploy.Deps {
     node_agent_client: fn(_node) { test_node_agent_client() },
     health_check_max_attempts: 10,
     health_check_initial_delay_ms: 50,
+    guest_agent_source: "priv/guest_agent/gooey_upgrade_agent.erl",
   )
 }
 

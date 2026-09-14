@@ -39,6 +39,13 @@ pub enum ImageKind {
     /// as a second, read-only block device rather than baked into each
     /// deployment's own `Rootfs` image.
     Erts,
+    /// A hot-upgrade package (`control_plane/hot_upgrade.package_upgrade`'s
+    /// own output - `relup`/`release.rel`/every app's new `ebin/`,
+    /// gzip-tarred) - fetched and verified the exact same
+    /// content-addressed way as the boot-time images, then relayed to
+    /// the guest agent over TCP rather than attached as a block device
+    /// (see `hotupgrade.rs`'s own doc comment on why).
+    HotUpgradePackage,
 }
 
 impl ImageKind {
@@ -47,6 +54,7 @@ impl ImageKind {
             ImageKind::Kernel => "kernel",
             ImageKind::Rootfs => "rootfs",
             ImageKind::Erts => "erts",
+            ImageKind::HotUpgradePackage => "hot-upgrade-packages",
         }
     }
 }
@@ -84,6 +92,7 @@ impl From<io::Error> for CacheError {
     }
 }
 
+#[derive(Clone)]
 pub struct ImageCache {
     root: PathBuf,
 }
