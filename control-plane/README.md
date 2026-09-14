@@ -229,6 +229,18 @@ export DATABASE_URL=postgres://gooey:gooey@localhost:5433/gooey
 gleam test
 ```
 
+**On Windows, run this from WSL, not native Git Bash/PowerShell** - confirmed
+directly, not assumed: native Windows Erlang's own `/tmp` resolves to
+`C:\tmp\...`, which doesn't line up with what Docker Desktop's Windows-side
+integration actually bind-mounts for a `docker run -v /tmp/...:/workspace`
+call, so the sandboxed build sees an empty mount and fails immediately with
+`error: Project not found ... unable to find gleam.toml` - not a real
+problem with the project, just the wrong path resolving on each side of the
+mount. Running from a WSL2 distro with Docker Desktop's WSL integration
+enabled (`wsl -d <distro>`) uses the same `/tmp` on both sides and works
+correctly - this is how `hex_cache_sandbox_test.gleam` and
+`orchestrate_test.gleam` are actually exercised.
+
 ## Cold deploy flow
 
 Wires build artifact retrieval, scheduler-driven node selection, node-agent

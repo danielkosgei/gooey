@@ -16,6 +16,15 @@
 //// test's own module doc and the root README. Fails loudly rather
 //// than skipping if the sandbox image isn't there, matching this
 //// suite's established convention.
+////
+//// If the checksum assertion below fails with every `.beam` file
+//// differing: don't assume a regression before reading
+//// `docs/build-orchestration.md`'s "Dependency caching" section,
+//// "On an occasional checksum-mismatch failure" - a real, reproduced-
+//// once local failure was investigated at length (real Linux/Docker
+//// runs, `beam_lib` inspection of embedded debug info) and traced to
+//// transient heavy host load, not a pipeline defect; re-run on a
+//// quieter host before digging further.
 
 import control_plane/build/hex_cache
 import filepath
