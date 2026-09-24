@@ -14,12 +14,14 @@ on:
       checks:
         description: "which bare-metal checks to run"
         type: choice
-        options: [real-boot, hot-upgrade, both]
+        # hot-upgrade: 500 WebSocket connections through live upgrades;
+        # rollback: fault-injected upgrades rolled back automatically.
+        options: [real-boot, hot-upgrade, rollback, all]
         default: real-boot
 
 jobs:
   real-vm-boot:
-    if: inputs.checks != 'hot-upgrade'
+    if: inputs.checks == 'real-boot' || inputs.checks == 'all'
     runs-on: [self-hosted, kvm]
     # A cold `cargo build --release` (no registry/target cache on this
     # runner) plus the actual VM boot ran past the original 10-minute
@@ -124,6 +126,7 @@ jobs:
           set -euo pipefail
           gleam deps download
           GOOEY_BARE_METAL_OUT="$RUNNER_TEMP/bm" gleam run -m control_plane/hot_upgrade_bare_metal_fixtures
+          GOOEY_BARE_METAL_OUT="$RUNNER_TEMP/rbm" gleam run -m control_plane/hot_upgrade_rollback_bare_metal_fixtures
 
       - name: Download image-pipeline artifacts
         run: |
@@ -132,12 +135,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Build the fixture rootfs
+      - name: Build the fixture rootfs images
         run: |
           set -euo pipefail
-          mkdir -p hot-upgrade-fixtures
-          RELEASE_DIR="$RUNNER_TEMP/bm/release" bash image-pipeline/rootfs/swap-release.sh "$RUNNER_TEMP/images/rootfs.ext4" hot-upgrade-fixtures/rootfs.ext4
-          cp -r "$RUNNER_TEMP/bm/packages" "$RUNNER_TEMP/bm/plan.txt" hot-upgrade-fixtures/
+          for pair in ws:bm rollback:rbm; do
+            name="${pair%%:*}"; src="$RUNNER_TEMP/${pair##*:}"
+            mkdir -p "hot-upgrade-fixtures/$name"
+            RELEASE_DIR="$src/release" bash image-pipeline/rootfs/swap-release.sh "$RUNNER_TEMP/images/rootfs.ext4" "hot-upgrade-fixtures/$name/rootfs.ext4"
+            cp -r "$src/packages" "$src/plan.txt" "hot-upgrade-fixtures/$name/"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -190,7 +196,20 @@ jobs:
           echo "FIRECRACKER_BIN=$PWD/firecracker" >> "$GITHUB_ENV"
 
       - name: Hold 500 connections through real hot upgrades
+        if: inputs.checks == 'hot-upgrade' || inputs.checks == 'all'
         run: bash ./verify-hot-upgrade.sh
         working-directory: node-agent
         env:
           NODE_AGENT_FIRECRACKER_BINARY: ${{ env.FIRECRACKER_BIN }}
+          FIXTURES_DIR: ${{ github.workspace }}/node-agent/hot-upgrade-fixtures/ws
+
+      # Every fault-injected upgrade (unhealthy, crash loop, hang, crash in
+      # code_change, halt) must leave the node healthy on v1, and the
+      # healthy one must commit - see node-agent/verify-hot-upgrade-rollback.sh.
+      - name: Roll back fault-injected upgrades automatically
+        if: inputs.checks == 'rollback' || inputs.checks == 'all'
+        run: bash ./verify-hot-upgrade-rollback.sh
+        working-directory: node-agent
+        env:
+          NODE_AGENT_FIRECRACKER_BINARY: ${{ env.FIRECRACKER_BIN }}
+          FIXTURES_DIR: ${{ github.workspace }}/node-agent/hot-upgrade-fixtures/rollback

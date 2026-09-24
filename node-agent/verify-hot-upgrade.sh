@@ -22,7 +22,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMAGES_DIR="${IMAGES_DIR:-$SCRIPT_DIR/test-images}"
-FIXTURES_DIR="${FIXTURES_DIR:-$SCRIPT_DIR/hot-upgrade-fixtures}"
+FIXTURES_DIR="${FIXTURES_DIR:-$SCRIPT_DIR/hot-upgrade-fixtures/ws}"
 NODE_AGENT_BIN="${NODE_AGENT_BIN:-$SCRIPT_DIR/target/release/node-agent}"
 WS_LOAD_BIN="${WS_LOAD_BIN:-$SCRIPT_DIR/target/release/examples/ws_load}"
 PORT="${PORT:-17778}"
@@ -117,7 +117,13 @@ while read -r cur new expect tag; do
   echo
   echo "=== hot upgrade $cur -> $new (expect $expect)"
   req="{\"release_name\":\"wsapp\",\"current_vsn\":\"$cur\",\"new_vsn\":\"$new\",\"package_source\":\"file://$pkg\",\"package_sha256\":\"$(sha "$pkg")\"}"
-  resp="$(curl -s --max-time 180 -X POST "http://127.0.0.1:$PORT/vms/$VM_ID/hot-upgrade" -d "$req")"
+  # node-agent relays in the background: start it, then poll for the verdict.
+  code="$(curl -s -o "$RUNTIME_DIR/upgrade.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/vms/$VM_ID/hot-upgrade" -d "$req")"
+  [ "$code" = "202" ] || fail "POST hot-upgrade returned $code: $(cat "$RUNTIME_DIR/upgrade.json")"
+  for _ in $(seq 1 360); do
+    resp="$(curl -s --max-time 10 "http://127.0.0.1:$PORT/vms/$VM_ID/hot-upgrade")"
+    case "$resp" in *'"status":"in_progress"'*) sleep 0.5 ;; *) break ;; esac
+  done
   # One event per line for the log.
   echo "$resp" | sed 's/","/"\n  "/g; s/"events":\["/events:\n  "/'
   status="$(printf '%s' "$resp" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')"
