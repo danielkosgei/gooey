@@ -8,12 +8,18 @@ on:
   workflow_dispatch:
     inputs:
       image_pipeline_run_id:
-        description: "image-pipeline workflow run ID to pull a real vmlinux/rootfs.ext4/erts-drive.ext4 from"
+        description: "image-pipeline workflow run ID to pull a real vmlinux/rootfs.ext4/erts-drive.ext4 from (its artifacts expire after 7 days)"
         required: true
-        default: "34709741628"
+        default: "35939248231"
+      checks:
+        description: "which bare-metal checks to run"
+        type: choice
+        options: [real-boot, hot-upgrade, both]
+        default: real-boot
 
 jobs:
   real-vm-boot:
+    if: inputs.checks != 'hot-upgrade'
     runs-on: [self-hosted, kvm]
     # A cold `cargo build --release` (no registry/target cache on this
     # runner) plus the actual VM boot ran past the original 10-minute
@@ -81,6 +87,110 @@ jobs:
 
       - name: Run the real end-to-end boot verification
         run: ./verify-real-boot.sh
+        working-directory: node-agent
+        env:
+          NODE_AGENT_FIRECRACKER_BINARY: ${{ env.FIRECRACKER_BIN }}
+
+  # Builds everything the hot-upgrade check boots, on a hosted runner (the
+  # kvm runner has no Erlang/Gleam toolchain and doesn't need one): the
+  # WebSocket fixture app as a bootable rootfs (image-pipeline's own
+  # rootfs with /release swapped - same init, busybox and glibc closure)
+  # plus the chain of upgrade packages, built by the production
+  # diff/package pipeline.
+  hot-upgrade-fixtures:
+    if: inputs.checks != 'real-boot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.18.1"
+          rebar3-version: "3"
+      - uses: actions/cache@v4
+        with:
+          path: control-plane/build
+          key: ${{ runner.os }}-gleam-${{ hashFiles('control-plane/manifest.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gleam-
+
+      - name: Export the fixture release and upgrade packages
+        working-directory: control-plane
+        run: |
+          set -euo pipefail
+          gleam deps download
+          GOOEY_BARE_METAL_OUT="$RUNNER_TEMP/bm" gleam run -m control_plane/hot_upgrade_bare_metal_fixtures
+
+      - name: Download image-pipeline artifacts
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.image_pipeline_run_id }}" -n image-pipeline-out -D "$RUNNER_TEMP/images"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build the fixture rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p hot-upgrade-fixtures
+          RELEASE_DIR="$RUNNER_TEMP/bm/release" bash image-pipeline/rootfs/swap-release.sh "$RUNNER_TEMP/images/rootfs.ext4" hot-upgrade-fixtures/rootfs.ext4
+          cp -r "$RUNNER_TEMP/bm/packages" "$RUNNER_TEMP/bm/plan.txt" hot-upgrade-fixtures/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hot-upgrade-fixtures
+          path: hot-upgrade-fixtures
+          retention-days: 7
+
+  # Boots the fixture rootfs in a real Firecracker VM through node-agent
+  # and holds 500 real WebSocket connections through every upgrade in
+  # plan.txt - see node-agent/verify-hot-upgrade.sh.
+  real-vm-hot-upgrade:
+    if: inputs.checks != 'real-boot'
+    needs: hot-upgrade-fixtures
+    runs-on: [self-hosted, kvm]
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      # `gh run download`, not actions/download-artifact - see the
+      # real-vm-boot job's own comment on why that action fails here.
+      - name: Download images and fixtures
+        run: |
+          set -euo pipefail
+          gh run download "${{ inputs.image_pipeline_run_id }}" -n image-pipeline-out -D node-agent/test-images
+          gh run download "${{ github.run_id }}" -n hot-upgrade-fixtures -D node-agent/hot-upgrade-fixtures
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build node-agent and the load client
+        run: cargo build --release --bin node-agent --example ws_load
+        working-directory: node-agent
+
+      - name: Grant node-agent cap_net_admin
+        run: sudo setcap cap_net_admin+ep "$PWD/target/release/node-agent"
+        working-directory: node-agent
+
+      - name: Fetch firecracker
+        run: |
+          set -euo pipefail
+          VERSION="1.17.0"
+          SHA256="06094a1108ae9e82aa4c23a775aa92758f53f1175d422270d9d6162cb9ade558"
+          curl -fsSL -o fc.tgz "https://github.com/firecracker-microvm/firecracker/releases/download/v${VERSION}/firecracker-v${VERSION}-x86_64.tgz"
+          echo "${SHA256}  fc.tgz" | sha256sum -c -
+          tar xzf fc.tgz
+          fc_bin="$(find . -type f -name 'firecracker-v*-x86_64' | head -1)"
+          install -m 0755 "$fc_bin" "$PWD/firecracker"
+          echo "FIRECRACKER_BIN=$PWD/firecracker" >> "$GITHUB_ENV"
+
+      - name: Hold 500 connections through real hot upgrades
+        run: bash ./verify-hot-upgrade.sh
         working-directory: node-agent
         env:
           NODE_AGENT_FIRECRACKER_BINARY: ${{ env.FIRECRACKER_BIN }}

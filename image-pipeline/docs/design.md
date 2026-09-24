@@ -24,7 +24,9 @@ assumed:
 
 - **Boot args**: `node-agent/src/vm_manager.rs`'s `configure_and_start`
   already sends `console=ttyS0 reboot=k panic=1
-  ip=<guest_ip>::255.255.255.252::eth0:off`. This pipeline's kernel
+  ip=<guest_ip>::<host_ip>:255.255.255.252::eth0:off` (the gateway field
+  was missing until the first real guest-networking run caught it - see
+  `boot_args` there). This pipeline's kernel
   config is built to make that work as-is: `CONFIG_SERIAL_8250_CONSOLE`
   for `console=ttyS0`, `CONFIG_IP_PNP` for the static `ip=` param (so the
   guest needs no DHCP client or other userspace network setup - see

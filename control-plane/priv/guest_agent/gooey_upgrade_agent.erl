@@ -22,10 +22,14 @@
 %%   HOTUPGRADE <name> <current_vsn> <new_vsn> <package_len>\n
 %%   <package_len bytes: a gzip tar - start.{rel,boot,script}, relup, apps/<app>-<vsn>/ebin/*>
 %%
-%% and replies with exactly one line:
+%% and replies with zero or more progress lines, one per step of the
+%% connection-draining gate (see `gooey_upgrade_gate`), then exactly one
+%% final line:
 %%
-%%   OK <new_vsn>\n
-%%   FAILED <reason, with any newlines flattened to spaces>\n
+%%   EVENT <phase> <detail>\n       (repeated)
+%%   OK <new_vsn>\n                 made permanent
+%%   ROLLEDBACK <reasons>\n         health gate failed, old release restored
+%%   FAILED <reason>\n              refused or failed; newlines flattened
 %%
 %% This node was never booted via `-boot` (entrypoint.sh just does
 %% `erl -pa ... -eval ... -noshell` - see build-rootfs.sh), so
@@ -204,15 +208,17 @@ install_step(Conn, Cfg, Pre, Mods, Name, CurrentVsn, NewVsn, WorkDir, T0) ->
     NewReleaseDir = filename:join(ReleasesDir, NewVsn),
     ok = filelib:ensure_dir(filename:join(NewReleaseDir, "x")),
     {ok, _} = file:copy(filename:join(WorkDir, "relup"), filename:join(NewReleaseDir, "relup")),
+
+    NewRelFile = filename:join(WorkDir, "start.rel"),
+    NewAppDirs = app_dirs_from_package(WorkDir),
+    ok = pin_node_versions(NewRelFile, NewAppDirs),
+    ok = make_boot(NewRelFile, NewAppDirs),
     %% `install_release/2` also wants a boot script at the fixed name
     %% `start.boot` in the new version's own release directory -
     %% `hot_upgrade.gleam`'s own packaging already names the `.rel`/
     %% `.boot`/`.script` it generates `start.*` for exactly this
     %% reason (see that module's own `package_upgrade/5`).
     {ok, _} = file:copy(filename:join(WorkDir, "start.boot"), filename:join(NewReleaseDir, "start.boot")),
-
-    NewRelFile = filename:join(WorkDir, "start.rel"),
-    NewAppDirs = app_dirs_from_package(WorkDir),
 
     case release_handler:set_unpacked(NewRelFile, NewAppDirs) of
         {ok, _Vsn} ->
@@ -520,6 +526,46 @@ app_real_dir(App) ->
                 Path -> filename:dirname(filename:dirname(Path))
             end;
         Dir -> Dir
+    end.
+
+%% The package's `.rel` is generated on the control-plane host, so the
+%% apps it doesn't ship (erts, kernel, stdlib, sasl) carry *that* host's
+%% OTP versions - found on the first run against the VM image's own
+%% runtime, where RELEASES then listed kernel/sasl versions that don't
+%% exist on the node. Pins them to what this node actually runs, so
+%% RELEASES describes the node rather than the build host.
+pin_node_versions(RelFile, PackageApps) ->
+    {ok, [{release, NameVsn, {erts, _}, Apps}]} = file:consult(RelFile),
+    Shipped = [App || {App, _Vsn, _Dir} <- PackageApps],
+    Pinned = [pin_app(App, Shipped) || App <- Apps],
+    Term = {release, NameVsn, {erts, erlang:system_info(version)}, Pinned},
+    file:write_file(RelFile, io_lib:format("~p.~n", [Term])).
+
+%% `install_release/2` loads every app spec in the new release's
+%% `start.boot` into the application controller - so the host-built boot
+%% would also replace kernel/stdlib/sasl's *specs* (vsn, env defaults)
+%% with the build host's: after one upgrade, `application:get_key(kernel,
+%% vsn)` on the VM reported the host's kernel version. Regenerated here
+%% from the pinned `.rel` with `systools` (part of sasl, so present on
+%% every node that can hot-upgrade at all).
+make_boot(RelFile, PackageApps) ->
+    Paths = [filename:join([Dir, atom_to_list(App) ++ "-" ++ Vsn, "ebin"]) || {App, Vsn, Dir} <- PackageApps],
+    case systools:make_script(filename:rootname(RelFile), [{path, Paths}, {outdir, filename:dirname(RelFile)}, silent]) of
+        {ok, _Module, _Warnings} -> ok;
+        ok -> ok;
+        {error, Module, Error} -> throw({make_boot_failed, Module:format_error(Error)});
+        error -> throw(make_boot_failed)
+    end.
+
+pin_app(App, Shipped) ->
+    Name = element(1, App),
+    case lists:member(Name, Shipped) of
+        true -> App;
+        false ->
+            case application:get_key(Name, vsn) of
+                {ok, Vsn} -> setelement(2, App, Vsn);
+                undefined -> App
+            end
     end.
 
 %% The package this module receives lays every app out at
