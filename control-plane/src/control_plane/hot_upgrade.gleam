@@ -237,7 +237,21 @@ pub type PackageError {
 /// exports: `connections` returns the app's long-lived connection
 /// processes (`[pid]`, or `[#(Type, [pid])]`), `health` returns `ok` or
 /// `{error, Reason}`. Both optional - without `connections` the gate
-/// still watches error reports and `health`.
+/// still watches the release app, supervisor restarts and `health`.
+///
+/// The soak window (`window_ms`) is also what automatic rollback watches
+/// (see docs/hot-upgrade-deploy.md, "Automatic rollback"): the new
+/// release stays un-permanent until it passes, and any of these fails it
+/// - the release app stopping, a crash loop (`max_restarts` supervisor
+/// child restarts within `restart_window_ms`, or any supervisor giving
+/// up), `health_failures` consecutive failed or timed-out
+/// (`health_timeout_ms`) health probes, connection processes dying or
+/// disappearing (`max_abnormal_exits`, `max_lost_ratio`), and - only if
+/// set to 0 or more - error-level log events (`max_error_reports`; `-1`
+/// disables it, the default, since a single crash report is too noisy a
+/// signal on its own). Restarts and failed probes during the first
+/// `grace_ms` don't count: a restart burst while the new code warms up
+/// isn't a crash loop.
 pub type GateConfig {
   GateConfig(
     window_ms: Int,
@@ -250,23 +264,35 @@ pub type GateConfig {
     max_error_reports: Int,
     connections: Option(#(String, String)),
     health: Option(#(String, String)),
+    grace_ms: Int,
+    health_failures: Int,
+    health_timeout_ms: Int,
+    max_restarts: Int,
+    restart_window_ms: Int,
   )
 }
 
-/// A 30s window, no tolerated abnormal exits or error reports, and up
-/// to 5% of connections allowed to close on their own (normal churn).
+/// A 60s soak window with a 2s grace period, no tolerated abnormal exits,
+/// up to 5% of connections allowed to close on their own (normal churn),
+/// a crash loop at 5 restarts within 10s, and 3 consecutive failed
+/// health probes (2s timeout each) to fail.
 pub fn default_gate_config() -> GateConfig {
   GateConfig(
-    window_ms: 30_000,
+    window_ms: 60_000,
     poll_ms: 500,
     suspend_timeout_ms: 5000,
     code_change_timeout_ms: 5000,
     probe_timeout_ms: 1000,
     max_abnormal_exits: 0,
     max_lost_ratio: 0.05,
-    max_error_reports: 0,
+    max_error_reports: -1,
     connections: None,
     health: None,
+    grace_ms: 2000,
+    health_failures: 3,
+    health_timeout_ms: 2000,
+    max_restarts: 5,
+    restart_window_ms: 10_000,
   )
 }
 
@@ -294,7 +320,17 @@ pub fn render_gate_config(config: GateConfig) -> String {
           <> int.to_string(config.max_abnormal_exits)
           <> "}",
         "{max_lost_ratio," <> float.to_string(config.max_lost_ratio) <> "}",
-        "{max_error_reports," <> int.to_string(config.max_error_reports) <> "}",
+        "{max_error_reports,"
+          <> case config.max_error_reports < 0 {
+          True -> "infinity"
+          False -> int.to_string(config.max_error_reports)
+        }
+          <> "}",
+        "{grace_ms," <> int.to_string(config.grace_ms) <> "}",
+        "{health_failures," <> int.to_string(config.health_failures) <> "}",
+        "{health_timeout_ms," <> int.to_string(config.health_timeout_ms) <> "}",
+        "{max_restarts," <> int.to_string(config.max_restarts) <> "}",
+        "{restart_window_ms," <> int.to_string(config.restart_window_ms) <> "}",
       ],
       mfa("connections", config.connections),
       mfa("health", config.health),

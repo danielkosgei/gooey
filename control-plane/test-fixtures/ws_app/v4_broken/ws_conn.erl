@@ -10,7 +10,6 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAG, <<"v4">>).
--define(STATE_SIZE, 7).
 -record(state, {vsn = 3, sock, count = 0, buf = <<>>, label = <<"default">>, seen = 0}).
 
 start_link(Sock) -> gen_server:start_link(?MODULE, Sock, []).
@@ -41,7 +40,7 @@ handle_info(_Other, S) -> {noreply, S}.
 
 terminate(_Reason, _S) -> ok.
 
-code_change({down, _}, S, _Extra) -> {ok, truncate(S)};
+code_change({down, _}, S, _Extra) -> {ok, downgrade(S)};
 code_change(_Old, S, _Extra) -> {ok, upgrade(S)}.
 
 upgrade(S) when tuple_size(S) =:= 5 ->
@@ -50,9 +49,9 @@ upgrade(S) when tuple_size(S) =:= 6 ->
     list_to_tuple(tuple_to_list(setelement(2, S, 3)) ++ [0]);
 upgrade(S) -> S.
 
-truncate(S) when tuple_size(S) > ?STATE_SIZE ->
-    list_to_tuple(lists:sublist(tuple_to_list(S), ?STATE_SIZE));
-truncate(S) -> S.
+%% Back to v3's shape: drop `seen`.
+downgrade({state, 3, Sock, Count, Buf, Label, _Seen}) -> {state, 2, Sock, Count, Buf, Label};
+downgrade(S) -> S.
 
 drain(Bin, S) ->
     case ws_frame:decode(Bin) of

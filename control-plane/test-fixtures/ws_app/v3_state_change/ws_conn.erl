@@ -2,15 +2,15 @@
 %% <<"default">>). Every live connection's state has to be migrated from
 %% the 5-tuple `{state, 1, Sock, Count, Buf}` to the 6-tuple
 %% `{state, 2, Sock, Count, Buf, Label}` during the upgrade, and back
-%% again (by truncation) on a rollback. The "upgrade that changes the
-%% state shape" scenario.
+%% again on a rollback - by this version's own `code_change({down, _})`,
+%% since OTP runs the downgrade in the newer code. The "upgrade that
+%% changes the state shape" scenario.
 -module(ws_conn).
 -behaviour(gen_server).
 -export([start_link/1, go/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAG, <<"v3">>).
--define(STATE_SIZE, 6).
 -record(state, {vsn = 2, sock, count = 0, buf = <<>>, label = <<"default">>}).
 
 start_link(Sock) -> gen_server:start_link(?MODULE, Sock, []).
@@ -46,7 +46,7 @@ terminate(_Reason, _S) -> ok.
 %% Dispatching on the tuple's own size/version tag rather than the
 %% `OldVsn` argument is what lets this stay correct across skipped or
 %% repeated versions.
-code_change({down, _}, S, _Extra) -> {ok, truncate(S)};
+code_change({down, _}, S, _Extra) -> {ok, downgrade(S)};
 code_change(_Old, S, _Extra) -> {ok, upgrade(S)}.
 
 upgrade(S) when tuple_size(S) =:= 5 ->
@@ -54,9 +54,9 @@ upgrade(S) when tuple_size(S) =:= 5 ->
     list_to_tuple(tuple_to_list(setelement(2, S, 2)) ++ [<<"default">>]);
 upgrade(S) -> S.
 
-truncate(S) when tuple_size(S) > ?STATE_SIZE ->
-    setelement(2, list_to_tuple(lists:sublist(tuple_to_list(S), ?STATE_SIZE)), 2);
-truncate(S) -> S.
+%% Back to v1's shape: drop `label`.
+downgrade({state, 2, Sock, Count, Buf, _Label}) -> {state, 1, Sock, Count, Buf};
+downgrade(S) -> S.
 
 drain(Bin, S) ->
     case ws_frame:decode(Bin) of

@@ -7,17 +7,17 @@
 %% its second element (`{state, Vsn, Sock, Count, Buf, ...}`) - the
 %% convention every version of this module (and every real app author,
 %% see docs/hot-upgrade-app-authors.md) follows: new fields are only ever
-%% added at the end, and every version's `code_change/3` can *downgrade*
-%% by truncating fields it doesn't know about. That's what makes rollback
-%% work: on a downgrade OTP calls `code_change/3` in the *older* code,
-%% which has never heard of the newer fields but can still drop them.
+%% added at the end, and every version's `code_change({down, _}, ...)`
+%% converts its own state back to its predecessor's shape. That's what
+%% makes rollback work: on a downgrade OTP calls `code_change/3` in the
+%% *newer* code - the version being rolled back, which knows both shapes -
+%% before the older code is loaded back.
 -module(ws_conn).
 -behaviour(gen_server).
 -export([start_link/1, go/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAG, <<"v1">>).
--define(STATE_SIZE, 5).
 -record(state, {vsn = 1, sock, count = 0, buf = <<>>}).
 
 start_link(Sock) -> gen_server:start_link(?MODULE, Sock, []).
@@ -48,15 +48,8 @@ handle_info(_Other, S) -> {noreply, S}.
 
 terminate(_Reason, _S) -> ok.
 
-%% Append-only state: an upgrade only ever needs to fill in fields the
-%% older state lacks; a downgrade only ever needs to drop the ones this
-%% version doesn't know about.
-code_change({down, _}, S, _Extra) -> {ok, truncate(S)};
-code_change(_Old, S, _Extra) -> {ok, S}.
-
-truncate(S) when tuple_size(S) > ?STATE_SIZE ->
-    setelement(2, list_to_tuple(lists:sublist(tuple_to_list(S), ?STATE_SIZE)), 1);
-truncate(S) -> S.
+%% The first version: nothing older to convert to.
+code_change(_Vsn, S, _Extra) -> {ok, S}.
 
 drain(Bin, S) ->
     case ws_frame:decode(Bin) of
