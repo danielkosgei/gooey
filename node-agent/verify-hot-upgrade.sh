@@ -56,7 +56,9 @@ trap cleanup EXIT
 fail() {
   echo "FAIL: $*" >&2
   echo "--- node-agent log ---" >&2; cat "$AGENT_LOG" >&2 2>/dev/null || true
-  echo "--- VM console log (tail) ---" >&2; tail -n 80 "$CONSOLE_LOG" >&2 2>/dev/null || true
+  echo "--- VM console log ---" >&2; cat "$CONSOLE_LOG" >&2 2>/dev/null || true
+  echo "--- host network towards $GUEST_IP ---" >&2
+  { ip -br addr; ip route get "$GUEST_IP"; ping -c 2 -W 1 "$GUEST_IP"; } >&2 2>&1 || true
   [ -f "$REPORT.ready" ] && { echo "--- load client (at ready) ---" >&2; cat "$REPORT.ready" >&2; }
   exit 1
 }

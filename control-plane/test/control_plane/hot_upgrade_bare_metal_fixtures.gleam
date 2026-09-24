@@ -107,7 +107,7 @@ COMMAND=\"${1-default}\"
 run() {
   exec erl \\
     -pa \"$BASE\"/*/ebin \\
-    -eval \"ws_boot:start(" <> ws_port <> ")\" \\
+    -eval \"ws_boot:start(" <> ws_port <> "), io:format(\\\"wsapp: listening on " <> ws_port <> ", interfaces ~p~n\\\", [inet:getifaddrs()])\" \\
     -noshell \\
     -extra \"$@\"
 }
