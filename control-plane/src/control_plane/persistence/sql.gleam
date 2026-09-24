@@ -1255,6 +1255,54 @@ where id = $1;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `get_release_image` query
+/// defined in `./src/control_plane/persistence/sql/get_release_image.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetReleaseImageRow {
+  GetReleaseImageRow(
+    release_id: Uuid,
+    rootfs_source: String,
+    rootfs_sha256: String,
+    created_at: Timestamp,
+  )
+}
+
+/// The rootfs image a release boots from, if one has been built.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_release_image(
+  db: pog.Connection,
+  arg_1: Uuid,
+) -> Result(pog.Returned(GetReleaseImageRow), pog.QueryError) {
+  let decoder = {
+    use release_id <- decode.field(0, uuid_decoder())
+    use rootfs_source <- decode.field(1, decode.string)
+    use rootfs_sha256 <- decode.field(2, decode.string)
+    use created_at <- decode.field(3, pog.timestamp_decoder())
+    decode.success(GetReleaseImageRow(
+      release_id:,
+      rootfs_source:,
+      rootfs_sha256:,
+      created_at:,
+    ))
+  }
+
+  "-- The rootfs image a release boots from, if one has been built.
+select release_id, rootfs_source, rootfs_sha256, created_at
+from release_images
+where release_id = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_all_nodes` query
 /// defined in `./src/control_plane/persistence/sql/list_all_nodes.sql`.
 ///
@@ -1764,6 +1812,61 @@ order by version desc;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(app_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `record_release_image` query
+/// defined in `./src/control_plane/persistence/sql/record_release_image.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type RecordReleaseImageRow {
+  RecordReleaseImageRow(
+    release_id: Uuid,
+    rootfs_source: String,
+    rootfs_sha256: String,
+    created_at: Timestamp,
+  )
+}
+
+/// Records (or replaces) the rootfs image a release boots from.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn record_release_image(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: String,
+  arg_3: String,
+) -> Result(pog.Returned(RecordReleaseImageRow), pog.QueryError) {
+  let decoder = {
+    use release_id <- decode.field(0, uuid_decoder())
+    use rootfs_source <- decode.field(1, decode.string)
+    use rootfs_sha256 <- decode.field(2, decode.string)
+    use created_at <- decode.field(3, pog.timestamp_decoder())
+    decode.success(RecordReleaseImageRow(
+      release_id:,
+      rootfs_source:,
+      rootfs_sha256:,
+      created_at:,
+    ))
+  }
+
+  "-- Records (or replaces) the rootfs image a release boots from.
+insert into release_images (release_id, rootfs_source, rootfs_sha256)
+values ($1, $2, $3)
+on conflict (release_id) do update
+  set rootfs_source = excluded.rootfs_source,
+      rootfs_sha256 = excluded.rootfs_sha256
+returning release_id, rootfs_source, rootfs_sha256, created_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.text(arg_3))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }

@@ -406,12 +406,15 @@ Getting there found three real bugs, all fixed:
    the content-addressed image read-write. Fixed separately (per-VM
    rootfs copies, PR #35).
 
-**Known gap: a restart undoes a hot upgrade.** The VM boots `entrypoint.sh`
-from its image, not the release `RELEASES` marks permanent, and with
-per-VM rootfs copies the upgraded files are gone after a stop anyway -
-while control-plane has already moved the instance to the new release.
-Needs its own task (rebuild/redeploy the image for the new release, or
-boot from `RELEASES`).
+**A restart keeps the upgrade.** The VM boots `entrypoint.sh` from its
+image, not the release `RELEASES` marks permanent, and a VM's root disk is
+ephemeral - so the upgraded code has to come from the upgraded release's
+own image. `deploy_hot` builds and records that image
+(`deploy/rootfs_image.gleam`, `release_images`) before touching any
+instance, and advances the placement's `desired_release_id` once no
+running instance is left on the old release; `deploy.restart_instance`
+boots an instance on the release it is on now, from that image. See
+`docs/cold-deploy.md` ("Recorded images and restarting an instance").
 
 ### Not verified
 

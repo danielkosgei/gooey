@@ -41,6 +41,7 @@ import control_plane/build/tar_ffi
 import control_plane/deploy
 import control_plane/deploy/node_agent_client
 import control_plane/deploy/rootfs_builder
+import control_plane/deploy/rootfs_image
 import control_plane/persistence/applications.{type Application}
 import control_plane/persistence/fixtures
 import control_plane/persistence/ids
@@ -48,13 +49,17 @@ import control_plane/persistence/instances
 import control_plane/persistence/nodes
 import control_plane/persistence/placements
 import control_plane/persistence/regions.{type Region}
+import control_plane/persistence/release_images
 import control_plane/persistence/releases
 import control_plane/persistence/test_support.{with_db}
 import control_plane/scheduling
 import control_plane/scheduling/placement
 import envoy
+import gleam/erlang/process
 import gleam/int
+import gleam/option.{Some}
 import gleam/result
+import gleam/string
 import pog
 import simplifile
 import youid/uuid
@@ -212,6 +217,91 @@ pub fn a_provisioning_failure_rolls_back_without_a_partial_deploy_test() {
   assert only_instance.status == instances.Failed
 }
 
+/// The restart half of "a restart must not undo a hot upgrade": after a
+/// permanent hot upgrade the instance's `release_id` names the new
+/// release and that release's image is recorded (`hot_upgrade.deploy_hot`
+/// records it before touching any instance). A restart has to boot
+/// *that* image. The first release's recorded image is made unbootable
+/// here (a checksum node-agent will refuse), so booting it instead would
+/// fail the restart outright.
+pub fn a_restart_boots_the_release_the_instance_was_upgraded_to_test() {
+  use db <- with_db()
+  let deps = test_deps(db)
+
+  let app = fixtures.application(db)
+  let region = fixtures.region(db)
+  let _node = healthy_node(db, region, "deploy-restart@node")
+  let first_release = built_release_with_artifact(db, app, deps.storage)
+  let upgraded_release = built_release_with_artifact(db, app, deps.storage)
+  let resources =
+    placement.ResourceRequirements(cpu_millicores: 100, memory_mb: 64)
+
+  let assert Ok(outcome) =
+    deploy.deploy_cold(deps, app.id, region.id, first_release.id, 1, resources)
+  let assert [instance] = outcome.instances
+  // A cold deploy records the image it built for its release.
+  let assert Ok(Some(first_image)) = release_images.get(db, first_release.id)
+  assert first_image.rootfs_sha256 == dummy_image_sha256
+
+  // What a permanent hot upgrade leaves behind.
+  let assert Ok(_) =
+    release_images.record(
+      db,
+      upgraded_release.id,
+      dummy_image_source,
+      dummy_image_sha256,
+    )
+  let assert Ok(_) =
+    instances.update_release(db, instance.id, upgraded_release.id)
+  let assert Ok(_) =
+    release_images.record(
+      db,
+      first_release.id,
+      dummy_image_source,
+      unbootable_sha256,
+    )
+
+  // The VM goes down.
+  stop_test_vm(instance)
+  wait_for_vm_status(instance, node_agent_client.Stopped, 50)
+  let assert Ok(_) = instances.update_status(db, instance.id, instances.Stopped)
+
+  let assert Ok(restarted) =
+    deploy.restart_instance(deps, instance.id, resources)
+  assert restarted.rootfs
+    == rootfs_image.ImageRef(dummy_image_source, dummy_image_sha256)
+  assert restarted.instance.release_id == upgraded_release.id
+  assert restarted.instance.status == instances.Running
+  // Same VM id, running again on node-agent's side.
+  let assert Ok(node_agent_client.Running) =
+    node_agent_client.get_vm_status(
+      test_node_agent_client(),
+      ids.instance_id_to_string(instance.id),
+    )
+
+  stop_test_vm(instance)
+}
+
+pub fn a_running_instance_is_not_restarted_test() {
+  use db <- with_db()
+  let deps = test_deps(db)
+
+  let app = fixtures.application(db)
+  let region = fixtures.region(db)
+  let _node = healthy_node(db, region, "deploy-no-restart@node")
+  let release = built_release_with_artifact(db, app, deps.storage)
+  let resources =
+    placement.ResourceRequirements(cpu_millicores: 100, memory_mb: 64)
+  let assert Ok(outcome) =
+    deploy.deploy_cold(deps, app.id, region.id, release.id, 1, resources)
+  let assert [instance] = outcome.instances
+
+  assert deploy.restart_instance(deps, instance.id, resources)
+    == Error(deploy.InstanceNotRestartable(instances.Running))
+
+  stop_test_vm(instance)
+}
+
 /// `fixtures.release` (used by the pure-persistence tests) writes a
 /// placeholder `artifact_ref` that was never actually uploaded
 /// anywhere - fine for a test that only needs a valid foreign key, not
@@ -274,6 +364,29 @@ fn stop_test_vm(instance: instances.Instance) -> Nil {
   let _ = node_agent_client.stop_vm(client, vm_id, force: True)
   Nil
 }
+
+/// Polls node-agent until `instance`'s VM reports `status` - a stop is
+/// asynchronous (the process exits, then node-agent records it).
+fn wait_for_vm_status(
+  instance: instances.Instance,
+  status: node_agent_client.VmStatus,
+  attempts_left: Int,
+) -> Nil {
+  let vm_id = ids.instance_id_to_string(instance.id)
+  case node_agent_client.get_vm_status(test_node_agent_client(), vm_id) {
+    Ok(current) if current == status -> Nil
+    _ if attempts_left > 0 -> {
+      process.sleep(50)
+      wait_for_vm_status(instance, status, attempts_left - 1)
+    }
+    other ->
+      panic as {
+        "VM never reached the expected status: " <> string.inspect(other)
+      }
+  }
+}
+
+const unbootable_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 const dummy_image_source = "file:///var/lib/gooey/test-images/dummy"
 
