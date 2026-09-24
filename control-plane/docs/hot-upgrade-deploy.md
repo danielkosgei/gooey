@@ -469,10 +469,14 @@ default), because one crash report on its own is too noisy.
    in-memory state is lost.
 3. **The node is restarted.** If the in-place rollback fails, the agent
    answers `FAILED needs_restart` and stops its node. If the node went
-   away on its own (it halted), node-agent's relay reports `lost`. Either
-   way the control plane waits for the VM to stop and restarts it with
-   `deploy.restart_instance`. That boots the instance's recorded release,
-   which is still the old one because the upgrade never became permanent.
+   away on its own (it halted), node-agent's relay reports `lost`.
+   - A `lost` connection isn't taken as a dead node on its own: the
+     control plane asks the guest's `STATUS` first. A node OTP restarted
+     in place answers that it is back on the old release.
+   - Only a VM that has actually stopped is restarted, with
+     `deploy.restart_instance`. That boots the instance's recorded
+     release, which is still the old one because the upgrade never
+     became permanent.
 4. **Cold redeploy.** If the restart fails too, the attempt is
    `rollback_failed` and `Deps.on_needs_cold_redeploy` runs - the cold
    redeploy of the previous release, and the alert.
@@ -538,6 +542,13 @@ new code wrote, and messages already sent to other nodes stay changed.
   bootstraps `release_handler`.
 - **A crash in `code_change` was reported as "install refused":**
   `release_handler` was in fact restarting the node.
+- **A node that restarts in place can beat its own reply:** on the
+  1-vCPU VM, OTP's restart after a crash in `code_change` killed the
+  agent before it sent its verdict. Two fixes:
+  - The agent now replies the moment it sees the restart.
+  - A lost connection is checked against the guest's `STATUS` before any
+    restart. Restarting here would have hit a VM that was still running
+    and raised a false `rollback_failed` alert.
 - **The two down-migration paths disagreed:** processes the agent
   migrated itself ran `code_change({down, _})` in the older code, while
   `release_handler` runs it in the newer code. Both now use OTP's order,
