@@ -529,7 +529,6 @@ fn ws_cast_subset(clients: Clients, skip: Int, count: Int, text: String) -> Nil
 /// just loaded), so each round trip below pairs the two real versions.
 pub fn state_migrations_convert_both_directions_test() {
   let root = "/tmp/gooey-migration-units-" <> uuid.v4_string()
-  let v1 = migration_dir(root, "v1", ["v1"])
   let v2 = migration_dir(root, "v2", ["v1", "v2_add_function"])
   let v3 = migration_dir(root, "v3", ["v1", "v3_state_change"])
   let v4 = migration_dir(root, "v4", ["v1", "v3_state_change", "v4_broken"])

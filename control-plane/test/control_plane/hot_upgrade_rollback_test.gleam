@@ -52,11 +52,44 @@ pub fn a_healthy_upgrade_is_committed_test() {
   use node <- with_node("v2_ok", 4400)
   bump_to(node, 5)
 
-  let #(lines, _ms) = upgrade(node)
+  // One upgrade at a time: a second request while the first is soaking
+  // is turned away.
+  let pending = upgrade_async(node)
+  process.sleep(1500)
+  let #(busy, _) = upgrade(node)
+  assert_final(busy, "FAILED busy")
+  let lines = await_upgrade(pending)
+
   assert_final(lines, "OK 1.0.1")
+  assert has_event(lines, "soaking")
   assert ctl(node, "RELEASES") |> string.contains("1.0.1:permanent")
   assert ctl(node, "VSN") == "v2/2"
   assert ctl(node, "GET") == "5"
+  assert agent_status(node)
+    == "STATUS current=1.0.1 permanent=1.0.1 busy=false last=1.0.1:permanent"
+
+  // Asking again for what is already permanent does nothing.
+  let #(again, _) = upgrade(node)
+  assert_final(again, "OK 1.0.1")
+  assert has_event(again, "already_permanent")
+}
+
+/// A committed upgrade rolled back on request - what the control plane
+/// does to nodes that already committed when a later node in the same
+/// rollout fails.
+pub fn a_committed_upgrade_can_be_downgraded_test() {
+  use node <- with_node("v2_ok", 4460)
+  bump_to(node, 5)
+  let #(lines, _) = upgrade(node)
+  assert_final(lines, "OK 1.0.1")
+
+  let down = agent_lines(node, "DOWNGRADE rbapp 1.0.1 1.0.0\n")
+  assert_final(down, "OK 1.0.0")
+  assert has_event(down, "downgrade_started")
+  assert ctl(node, "RELEASES") |> string.contains("1.0.0:permanent")
+  assert ctl(node, "VSN") == "v1/1"
+  assert ctl(node, "GET") == "5"
+  assert ctl(node, "HEALTH") == "ok"
 }
 
 /// A crash inside `code_change` happens after OTP's point of no return:
@@ -136,6 +169,10 @@ pub fn a_node_that_halts_comes_back_on_v1_test() {
   assert ctl(restarted, "APP") == "running"
   // The counter lived in memory on a node that no longer exists.
   assert ctl(restarted, "GET") == "0"
+  // The attempt never finished - which is what the control plane
+  // reconciles from.
+  assert agent_status(restarted)
+    == "STATUS current=1.0.0 permanent=1.0.0 busy=false last=1.0.1:in_progress"
   stop_guest(restarted.guest)
 }
 
@@ -260,9 +297,30 @@ fn gate() -> hot_upgrade.GateConfig {
   )
 }
 
-/// Pushes v1 -> v2 and waits for the verdict; returns every reply line
-/// and how long the whole upgrade (and any rollback) took.
-fn upgrade(node: Node) -> #(List(String), Int) {
+fn upgrade_async(node: Node) -> UpgradeRef {
+  ffi_upgrade_async(node.spec.agent_port, upgrade_request(node))
+}
+
+fn await_upgrade(ref: UpgradeRef) -> List(String) {
+  let assert Ok(lines) = ffi_upgrade_await(ref, recovery_bound_ms + 5000)
+  list.each(lines, fn(l) { io.println("  " <> l) })
+  lines
+}
+
+/// Sends one request line to the agent and collects its reply lines.
+fn agent_lines(node: Node, request: String) -> List(String) {
+  await_upgrade(ffi_upgrade_async(
+    node.spec.agent_port,
+    bit_array.from_string(request),
+  ))
+}
+
+fn agent_status(node: Node) -> String {
+  let assert [line] = agent_lines(node, "STATUS\n")
+  line
+}
+
+fn upgrade_request(node: Node) -> BitArray {
   let tar =
     fixtures.package_app(
       app,
@@ -279,19 +337,19 @@ fn upgrade(node: Node) -> #(List(String), Int) {
     <> " 1.0.0 1.0.1 "
     <> int.to_string(bit_array.byte_size(bytes))
     <> "\n"
+  bit_array.append(bit_array.from_string(header), bytes)
+}
+
+/// Pushes v1 -> v2 and waits for the verdict; returns every reply line
+/// and how long the whole upgrade (and any rollback) took.
+fn upgrade(node: Node) -> #(List(String), Int) {
   let started = timestamp.system_time()
-  let ref =
-    ffi_upgrade_async(
-      node.spec.agent_port,
-      bit_array.append(bit_array.from_string(header), bytes),
-    )
-  let assert Ok(lines) = ffi_upgrade_await(ref, recovery_bound_ms + 5000)
+  let lines = await_upgrade(upgrade_async(node))
   let ms =
     timestamp.difference(started, timestamp.system_time())
     |> duration.to_seconds
     |> fn(s) { s *. 1000.0 }
     |> float.truncate
-  list.each(lines, fn(l) { io.println("  " <> l) })
   #(lines, ms)
 }
 
@@ -306,6 +364,8 @@ fn assert_back_on_v1(node: Node, count: Int, recovery_ms: Int) -> Nil {
   assert ctl(node, "APP") == "running"
   // The long-lived process kept its state through upgrade and rollback.
   assert ctl(node, "GET") == int.to_string(count)
+  assert agent_status(node)
+    == "STATUS current=1.0.0 permanent=1.0.0 busy=false last=1.0.1:rolled_back"
 }
 
 fn bump_to(node: Node, n: Int) -> Nil {

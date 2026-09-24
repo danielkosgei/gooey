@@ -31,6 +31,25 @@
 %%   ROLLEDBACK <reasons>\n         health gate failed, old release restored
 %%   FAILED <reason>\n              refused or failed; newlines flattened
 %%
+%% Two more requests, for the control plane's automatic rollback:
+%%
+%%   DOWNGRADE <name> <current_vsn> <target_vsn>\n
+%%     Roll an upgrade that was already made permanent back to
+%%     `target_vsn` (a multi-node rollout halted on a later node): the same
+%%     rollback path as a failed soak window, then `make_permanent` of the
+%%     target. Same reply shape; `OK <target_vsn>` on success.
+%%   STATUS\n
+%%     One line: `STATUS current=<vsn> permanent=<vsn> busy=<bool>
+%%     last=<target>:<outcome>` - what `release_handler` (or, before it
+%%     has started, the RELEASES file) says, whether an upgrade is running
+%%     right now, and how the last one ended (`in_progress` if it never
+%%     finished - the node went away mid-upgrade). How the control plane
+%%     reconciles after losing track of an attempt.
+%%
+%% Only one HOTUPGRADE/DOWNGRADE runs at a time (`FAILED busy`), and a
+%% HOTUPGRADE to a release that is already permanent answers `OK` without
+%% doing anything again.
+%%
 %% This node was never booted via `-boot` (entrypoint.sh just does
 %% `erl -pa ... -eval ... -noshell` - see build-rootfs.sh), so
 %% `release_handler` has no idea a "current release" exists at all
@@ -134,19 +153,22 @@ handle(Conn) ->
     Reply = case gen_tcp:recv(Conn, 0) of
         {ok, HeaderLine} ->
             case parse_header(HeaderLine) of
+                status ->
+                    {status, status_line()};
                 {ok, Name, CurrentVsn, NewVsn, PackageLen} ->
                     inet:setopts(Conn, [{packet, raw}]),
                     case gen_tcp:recv(Conn, PackageLen) of
                         {ok, PackageBytes} ->
-                            try
+                            exclusively(NewVsn, fun() ->
                                 do_upgrade(Conn, Name, CurrentVsn, NewVsn, PackageBytes)
-                            catch
-                                Class:Reason:Stack ->
-                                    {failed, {Class, Reason, Stack}}
-                            end;
+                            end);
                         {error, RecvReason} ->
                             {failed, {recv_package_failed, RecvReason}}
                     end;
+                {downgrade, Name, CurrentVsn, TargetVsn} ->
+                    exclusively(TargetVsn, fun() ->
+                        do_downgrade(Conn, Name, CurrentVsn, TargetVsn)
+                    end);
                 {error, ParseReason} ->
                     {failed, ParseReason}
             end;
@@ -182,10 +204,72 @@ parse_header(Line) ->
                 {Len, []} when Len >= 0 -> {ok, Name, CurrentVsn, NewVsn, Len};
                 _ -> {error, bad_package_length}
             end;
+        ["DOWNGRADE", Name, CurrentVsn, TargetVsn] -> {downgrade, Name, CurrentVsn, TargetVsn};
+        ["STATUS"] -> status;
         _ -> {error, malformed_header}
     end.
 
+%% One upgrade or downgrade at a time per node (the registered name is
+%% the lock - released when this connection's process exits, however it
+%% exits), with its outcome recorded for `STATUS` - `in_progress` first,
+%% so an attempt the node never finished reads as exactly that.
+exclusively(TargetVsn, Fun) ->
+    try register(gooey_upgrade_in_progress, self()) of
+        true ->
+            record_outcome(TargetVsn, in_progress),
+            Result = try Fun() catch Class:Reason:Stack -> {failed, {Class, Reason, Stack}} end,
+            record_outcome(TargetVsn, outcome_of(Result)),
+            Result
+    catch
+        error:badarg -> {failed, busy}
+    end.
+
+outcome_of({ok, _}) -> permanent;
+outcome_of({rolled_back, _}) -> rolled_back;
+outcome_of({failed, _}) -> failed.
+
+record_outcome(TargetVsn, Outcome) ->
+    Path = filename:join(root_dir(), "last_upgrade"),
+    ok = filelib:ensure_dir(Path),
+    file:write_file(Path, io_lib:format("~p.~n", [{TargetVsn, Outcome}])).
+
+status_line() ->
+    {Current, Permanent} = releases_now(),
+    Busy = whereis(gooey_upgrade_in_progress) =/= undefined,
+    Last = case file:consult(filename:join(root_dir(), "last_upgrade")) of
+        {ok, [{Vsn, Outcome}]} -> io_lib:format("~s:~p", [Vsn, Outcome]);
+        _ -> "none"
+    end,
+    lists:flatten(io_lib:format("STATUS current=~s permanent=~s busy=~p last=~s",
+                                [Current, Permanent, Busy, Last])).
+
+%% `release_handler`'s view once it runs; before that (a node that has
+%% never been upgraded, or one that restarted), the RELEASES file.
+releases_now() ->
+    Releases = case whereis(release_handler) of
+        undefined ->
+            case file:consult(filename:join([root_dir(), "releases", "RELEASES"])) of
+                {ok, [Rs]} -> [{V, S} || {release, _, V, _, _, S} <- Rs];
+                _ -> []
+            end;
+        _ -> [{V, S} || {_, V, _, S} <- release_handler:which_releases()]
+    end,
+    Permanent = case [V || {V, permanent} <- Releases] of [P | _] -> P; [] -> "none" end,
+    Current = case [V || {V, current} <- Releases] of [C | _] -> C; [] -> Permanent end,
+    {Current, Permanent}.
+
 do_upgrade(Conn, Name, CurrentVsn, NewVsn, PackageBytes) ->
+    case releases_now() of
+        {_, NewVsn} ->
+            %% Already done (a retried request, or a control plane that lost
+            %% track of an attempt that did finish).
+            emit(Conn, "already_permanent", "vsn=~s", [NewVsn]),
+            {ok, NewVsn};
+        _ ->
+            do_upgrade_now(Conn, Name, CurrentVsn, NewVsn, PackageBytes)
+    end.
+
+do_upgrade_now(Conn, Name, CurrentVsn, NewVsn, PackageBytes) ->
     T0 = now_ms(),
     WorkDir = filename:join([root_dir(), "versions", NewVsn]),
     ok = filelib:ensure_dir(filename:join(WorkDir, "x")),
@@ -273,6 +357,10 @@ install_and_gate(Conn, Cfg, Pre0, Mods, CurrentVsn, NewVsn, T0, CcMods) ->
 
 guarded_install(Conn, Cfg, Pre, Mods, CurrentVsn, NewVsn, T0, CcMods, Managed, TSuspended) ->
     OldVsns = [{M, gooey_upgrade_gate:module_vsn(M)} || {M, _} <- CcMods],
+    %% A later DOWNGRADE (after this release was made permanent) needs the
+    %% versions the old modules had, once the old code is long unloaded.
+    ok = file:write_file(filename:join([root_dir(), "versions", NewVsn, "old_vsns"]),
+                         io_lib:format("~p.~n", [{CurrentVsn, OldVsns}])),
     %% Monitors go up *before* the install so a connection process that
     %% dies during the migration itself counts too.
     W = gooey_upgrade_gate:begin_window(Cfg, Pre, Mods),
@@ -323,6 +411,33 @@ after_install(Conn, Cfg, W, Pre, CurrentVsn, NewVsn, T0, CcMods, Managed, OldVsn
                  [length(Failures), lists:sublist([R || {_, R} <- Failures], 3)]),
             rollback(Conn, Cfg, Pre, CurrentVsn, NewVsn, [{code_change_failed, length(Failures)}],
                      T0, CcMods, Managed, Migrated, OldVsns, true)
+    end.
+
+%% Rolls a node that already made `CurrentVsn` permanent back to
+%% `TargetVsn` - the path a failed soak takes (same suspend, down-migrate,
+%% install, verify), started on request, then made permanent.
+do_downgrade(Conn, _Name, CurrentVsn, TargetVsn) ->
+    T0 = now_ms(),
+    case releases_now() of
+        {TargetVsn, TargetVsn} ->
+            emit(Conn, "already_permanent", "vsn=~s", [TargetVsn]),
+            {ok, TargetVsn};
+        {CurrentVsn, _} ->
+            WorkDir = filename:join([root_dir(), "versions", CurrentVsn]),
+            {ok, [{TargetVsn, OldVsns}]} = file:consult(filename:join(WorkDir, "old_vsns")),
+            Cfg = (gooey_upgrade_gate:read_config(filename:join(WorkDir, "gate.config")))#{app => undefined},
+            CcMods = gooey_upgrade_gate:code_change_mods(filename:join(WorkDir, "relup"), TargetVsn),
+            Pids = gooey_upgrade_gate:connection_pids(Cfg),
+            Managed = gooey_upgrade_gate:unmanaged(Pids),
+            Pre = #{connections => Pids, count => length(Pids)},
+            emit(Conn, "downgrade_started", "from=~s to=~s", [CurrentVsn, TargetVsn]),
+            case rollback(Conn, Cfg, Pre, TargetVsn, CurrentVsn, [downgrade_requested], T0,
+                          CcMods, Managed, Managed, OldVsns, false) of
+                {rolled_back, _} -> make_permanent(Conn, TargetVsn, T0);
+                Other -> Other
+            end;
+        {Actual, _} ->
+            {failed, {not_current, CurrentVsn, Actual}}
     end.
 
 %% `release_handler` answers an install that failed after the point of no
@@ -653,6 +768,8 @@ root_dir() ->
         Dir -> Dir
     end.
 
+send_reply(Conn, {status, Line}) ->
+    gen_tcp:send(Conn, [Line, "\n"]);
 send_reply(Conn, {ok, Vsn}) ->
     gen_tcp:send(Conn, ["OK ", Vsn, "\n"]);
 send_reply(Conn, {rolled_back, Reasons}) ->
