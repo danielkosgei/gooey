@@ -31,8 +31,7 @@
 //// faithful result.
 
 import control_plane/build/shell
-import control_plane/hot_upgrade
-import control_plane/hotupgrade
+import control_plane/hot_upgrade_ws_fixtures as fixtures
 import envoy
 import filepath
 import gleam/bit_array
@@ -46,11 +45,7 @@ import gleam/string
 import simplifile
 import youid/uuid
 
-const fixtures = "test-fixtures/ws_app"
-
-const agent_source = "priv/guest_agent/gooey_upgrade_agent.erl"
-
-const app = "wsapp"
+const app = fixtures.app
 
 // ---------------------------------------------------------------- scenarios
 
@@ -278,13 +273,16 @@ fn with_env(
   let releases =
     list.index_map(all, fn(overrides, i) {
       let dir = root <> "/release-" <> int.to_string(i)
-      build_release(dir, "1.0." <> int.to_string(i), overrides)
+      fixtures.build_release(dir, "1.0." <> int.to_string(i), overrides)
       dir
     })
   let assert [baseline_dir, ..] = releases
   let agent_ebin = root <> "/agent-ebin"
   let assert Ok(Nil) = simplifile.create_directory_all(agent_ebin)
-  compile_all(agent_ebin, filepath.directory_name(agent_source))
+  fixtures.compile_all(
+    agent_ebin,
+    filepath.directory_name(fixtures.agent_source),
+  )
 
   let env =
     Env(
@@ -342,72 +340,6 @@ fn start_clients(env: Env, _unused: Int) -> Clients {
   ws_run(env.ws_port, env.connections, 50)
 }
 
-fn build_release(dir: String, vsn: String, overrides: List(String)) -> Nil {
-  let src = dir <> "/src"
-  let ebin = dir <> "/" <> app <> "/ebin"
-  let assert Ok(Nil) = simplifile.create_directory_all(src)
-  let assert Ok(Nil) = simplifile.create_directory_all(ebin)
-  copy_erl_files(filepath.join(fixtures, "common"), src)
-  list.each(overrides, fn(name) {
-    // Overrides layer over `common/` in order - later wins.
-    copy_erl_files(filepath.join(fixtures, name), src)
-  })
-  let modules = compile_all(ebin, src)
-  let app_file =
-    "{application, "
-    <> app
-    <> ", [\n  {description, \"\"},\n  {vsn, \""
-    <> vsn
-    <> "\"},\n  {applications, [kernel, stdlib]},\n  {modules, ["
-    <> string.join(modules, ", ")
-    <> "]},\n  {registered, []}\n]}.\n"
-  let assert Ok(Nil) = simplifile.write(ebin <> "/" <> app <> ".app", app_file)
-  Nil
-}
-
-fn copy_erl_files(from: String, to: String) -> Nil {
-  let assert Ok(entries) = simplifile.read_directory(from)
-  entries
-  |> list.filter(fn(e) { string.ends_with(e, ".erl") })
-  |> list.each(fn(e) {
-    let assert Ok(Nil) =
-      simplifile.copy_file(at: filepath.join(from, e), to: filepath.join(to, e))
-    Nil
-  })
-}
-
-/// Compiles every `.erl` in `src` into `ebin`; returns the module names.
-fn compile_all(ebin: String, src: String) -> List(String) {
-  let assert Ok(entries) = simplifile.read_directory(src)
-  let files = list.filter(entries, fn(e) { string.ends_with(e, ".erl") })
-  let assert Ok(result) =
-    shell.run(
-      command: "erlc",
-      args: list.append(
-        ["-o", ebin],
-        list.map(files, fn(f) { filepath.join(src, f) }),
-      ),
-      cwd: None,
-      env: [],
-      timeout_ms: Some(60_000),
-    )
-  let assert 0 = result.exit_code
-    as { "erlc failed compiling " <> src <> ": " <> result.output }
-  list.map(files, fn(f) { string.drop_end(f, 4) })
-}
-
-fn test_gate(window_ms: Int) -> hot_upgrade.GateConfig {
-  hot_upgrade.GateConfig(
-    ..hot_upgrade.default_gate_config(),
-    window_ms:,
-    poll_ms: 100,
-    probe_timeout_ms: 500,
-    max_lost_ratio: 0.0,
-    connections: Some(#("ws_health", "connections")),
-    health: Some(#("ws_health", "check")),
-  )
-}
-
 /// Diffs `env.releases[i]` against the release currently running and
 /// packages the upgrade with a short test gate window.
 fn package(
@@ -422,23 +354,13 @@ fn package(
     <> "/work-"
     <> string.replace(new_vsn, ".", "_")
     <> uuid.v4_string()
-  let assert Ok(report) =
-    hotupgrade.diff_releases(
-      old_shipment_dir: from_dir,
-      new_shipment_dir: to_dir,
-      release_app: app,
-      work_dir:,
-    )
-  assert report.verdict == hotupgrade.Upgradable
-  let tar = work_dir <> ".tar.gz"
-  let assert Ok(Nil) =
-    hot_upgrade.package_upgrade(
-      report,
-      work_dir,
-      app,
+  let tar =
+    fixtures.package(
+      from_dir,
+      to_dir,
       new_vsn,
-      test_gate(window_ms),
-      tar,
+      fixtures.gate(window_ms),
+      work_dir,
     )
   let assert Ok(bytes) = simplifile.read_bits(tar)
   bytes
@@ -643,7 +565,7 @@ fn migration_dir(
   overrides: List(String),
 ) -> String {
   let dir = root <> "/" <> name
-  build_release(dir, "1.0.0", overrides)
+  fixtures.build_release(dir, "1.0.0", overrides)
   dir <> "/" <> app <> "/ebin"
 }
 
