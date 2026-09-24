@@ -46,13 +46,12 @@ import control_plane/build/tar_ffi
 import control_plane/deploy/node_agent_client.{type Client}
 import control_plane/deploy/rootfs_builder.{type Build}
 import control_plane/deploy/rootfs_image
+import control_plane/hot_rollout
 import control_plane/hotupgrade
 import control_plane/hotupgrade/module_diff
-import control_plane/persistence/hot_upgrade_attempts
-import control_plane/persistence/hot_upgrade_events
+import control_plane/persistence/hot_deploys
 import control_plane/persistence/ids.{
-  type ApplicationId, type InstanceId, type NodeId, type RegionId,
-  type ReleaseId,
+  type ApplicationId, type RegionId, type ReleaseId,
 }
 import control_plane/persistence/instances
 import control_plane/persistence/nodes
@@ -102,6 +101,19 @@ pub type Deps {
     /// a cold redeploy needs app/region/resource context this module
     /// doesn't have - and the alert. Receives the instance and reason.
     on_needs_cold_redeploy: fn(instances.Instance, String) -> Nil,
+    /// Boots a stopped or failed instance again on its recorded release -
+    /// `deploy.restart_instance` with the instance's resources. How a node
+    /// that went away mid-upgrade comes back on the old release.
+    restart_instance: fn(instances.Instance) -> Result(Nil, String),
+    /// After a rollout of a placement rolls back, another one isn't
+    /// started for this long.
+    rollback_cooldown_seconds: Int,
+    /// How often a rollout polls node-agent for an attempt's progress,
+    /// how long it follows one attempt before leaving it for `resume`,
+    /// and how long it waits for a VM to stop after its node went away.
+    poll_interval_ms: Int,
+    attempt_timeout_ms: Int,
+    vm_stop_timeout_ms: Int,
     /// Builds the rootfs image of the release being upgraded *to*, and
     /// where node-agent fetches it from - the same two injectable pieces
     /// as `deploy.Deps`'s `build_rootfs`/`rootfs_image_url`. See
@@ -481,36 +493,30 @@ pub type HotDeployError {
   /// The upgraded release's rootfs image couldn't be built/recorded -
   /// raised before any instance is touched.
   RootfsImageFailed(rootfs_image.ImageError)
-}
-
-pub type InstanceOutcome {
-  InstanceOutcome(
-    instance_id: InstanceId,
-    node_id: NodeId,
-    result: node_agent_client.HotUpgradeResult,
-  )
-}
-
-pub type HotDeployOutcome {
-  HotDeployOutcome(
-    outcomes: List(InstanceOutcome),
-    /// Whether the placement's `desired_release_id` moved to the new
-    /// release - only once no running instance is left on the old one.
-    placement_advanced: Bool,
-  )
+  /// The placement already has a rollout in progress (the deploy lock).
+  RolloutInProgress
+  /// A rollout of this placement rolled back less than
+  /// `Deps.rollback_cooldown_seconds` ago.
+  InCooldown
+  /// A rollout to this release already rolled back once - never retried
+  /// automatically; pass `force: True` to try it again deliberately.
+  ReleaseRolledBackBefore
+  RolloutFailed(reason: String)
 }
 
 /// Runs one hot-upgrade deploy of `new_release_id` for `app_id` in
 /// `region_id`, end to end: diff it against whatever release that
 /// app+region's placement currently has running, and - only if the
 /// diff comes back `Upgradable` - package the result and drive every
-/// currently-`Running` instance on the old release through node-agent's
-/// hot-upgrade endpoint, one at a time, recording each attempt as it
-/// happens. Unlike `deploy_cold`, a partial failure here doesn't roll
-/// anything back: an instance that reached `Permanent` stays there even
-/// if a later one in the same call fails - each instance's own
-/// `hot_upgrade_attempts` history is the source of truth for what
-/// actually happened, not this function's return value alone.
+/// currently-`Running` instance on the old release through a hot rollout
+/// (`hot_rollout.gleam`): one instance at a time, each soaking before it
+/// is committed, every step recorded. The first instance that fails -
+/// rolled back by its own node, or unable to upgrade at all - halts the
+/// rollout, and the instances it already committed are rolled back too.
+///
+/// Refused while the placement has a rollout in progress, within
+/// `Deps.rollback_cooldown_seconds` of one that rolled back, and - unless
+/// `force` - for a release a previous rollout already rolled back.
 ///
 /// Two things keep a later restart or scale-up from undoing the upgrade
 /// (anything that boots an instance boots its release's rootfs image):
@@ -530,12 +536,14 @@ pub fn deploy_hot(
   region_id: RegionId,
   release_app: String,
   new_release_id: ReleaseId,
-) -> Result(HotDeployOutcome, HotDeployError) {
+  force: Bool,
+) -> Result(hot_rollout.RolloutOutcome, HotDeployError) {
   use new_release <- result.try(fetch_built_release(deps.db, new_release_id))
   use placement <- result.try(
     placements.get_for_app_region(deps.db, app_id, region_id)
     |> result.map_error(fn(err) { PlacementNotFound(string.inspect(err)) }),
   )
+  use Nil <- result.try(may_start(deps, placement, new_release_id, force))
   use old_release <- result.try(fetch_built_release(
     deps.db,
     placement.desired_release_id,
@@ -549,59 +557,89 @@ pub fn deploy_hot(
   case running {
     [] -> Error(NoRunningInstances)
     _ -> {
-      use outcomes <- result.try(deploy_hot_to(
+      use deploy <- result.try(prepare_rollout(
         deps,
+        placement,
         release_app,
         old_release,
         new_release,
-        running,
       ))
-      use placement_advanced <- result.try(advance_placement(
-        deps.db,
-        placement,
-        old_release.id,
-        new_release.id,
-      ))
-      Ok(HotDeployOutcome(outcomes, placement_advanced))
+      hot_rollout.continue(rollout_deps(deps), deploy)
+      |> result.map_error(RolloutFailed)
     }
   }
 }
 
-/// Moves the placement to `new_release_id` once none of its running
-/// instances is left on `old_release_id`.
-pub fn advance_placement(
-  db: pog.Connection,
+/// Picks up every rollout a control-plane restart left mid-way (call it
+/// once at startup): attempts still in flight are followed to their
+/// outcome - from node-agent's session, or the guest's own STATUS - and
+/// the rollout then carries on, or halts and reverts, from there.
+pub fn resume(
+  deps: Deps,
+) -> Result(List(Result(hot_rollout.RolloutOutcome, String)), HotDeployError) {
+  use active <- result.try(
+    hot_deploys.list_active(deps.db)
+    |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) }),
+  )
+  Ok(list.map(active, hot_rollout.continue(rollout_deps(deps), _)))
+}
+
+fn rollout_deps(deps: Deps) -> hot_rollout.RolloutDeps {
+  hot_rollout.RolloutDeps(
+    db: deps.db,
+    node_agent_client: deps.node_agent_client,
+    restart_instance: deps.restart_instance,
+    on_needs_cold_redeploy: deps.on_needs_cold_redeploy,
+    poll_interval_ms: deps.poll_interval_ms,
+    attempt_timeout_ms: deps.attempt_timeout_ms,
+    vm_stop_timeout_ms: deps.vm_stop_timeout_ms,
+  )
+}
+
+/// The deploy lock, the cooldown after a rollback, and - unless `force` -
+/// never automatically retrying a release that already rolled back.
+pub fn may_start(
+  deps: Deps,
   placement: placements.Placement,
-  old_release_id: ReleaseId,
   new_release_id: ReleaseId,
-) -> Result(Bool, HotDeployError) {
-  use still_old <- result.try(running_instances_on(
-    db,
-    placement.id,
-    old_release_id,
-  ))
-  case still_old {
-    [_, ..] -> Ok(False)
-    [] ->
-      placements.upsert(
-        db,
-        placement.app_id,
-        placement.region_id,
-        new_release_id,
-        placement.desired_replica_count,
-      )
-      |> result.map(fn(_) { True })
-      |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) })
+  force: Bool,
+) -> Result(Nil, HotDeployError) {
+  let persistence = fn(err) { PersistenceFailed(string.inspect(err)) }
+  use active <- result.try(
+    hot_deploys.list_active(deps.db) |> result.map_error(persistence),
+  )
+  use recent <- result.try(
+    hot_deploys.recent_rollbacks(
+      deps.db,
+      placement.id,
+      deps.rollback_cooldown_seconds,
+    )
+    |> result.map_error(persistence),
+  )
+  use failed_before <- result.try(
+    hot_deploys.failed_rollouts_to(deps.db, placement.id, new_release_id)
+    |> result.map_error(persistence),
+  )
+  case list.any(active, fn(d) { d.placement_id == placement.id }) {
+    True -> Error(RolloutInProgress)
+    False ->
+      case recent > 0, failed_before > 0 && !force {
+        True, _ -> Error(InCooldown)
+        False, True -> Error(ReleaseRolledBackBefore)
+        False, False -> Ok(Nil)
+      }
   }
 }
 
-fn deploy_hot_to(
+/// Diffs the two releases, builds the new release's image and the
+/// upgrade package, and records the rollout (taking the deploy lock).
+fn prepare_rollout(
   deps: Deps,
+  placement: placements.Placement,
   release_app: String,
   old_release: releases.Release,
   new_release: releases.Release,
-  running: List(instances.Instance),
-) -> Result(List(InstanceOutcome), HotDeployError) {
+) -> Result(hot_deploys.HotDeploy, HotDeployError) {
   use old_dir <- result.try(fetch_and_extract(deps.storage, old_release))
   use new_dir <- result.try(fetch_and_extract(deps.storage, new_release))
   use Nil <- result.try(
@@ -651,20 +689,25 @@ fn deploy_hot_to(
         new_release.id,
       ))
 
-      let outcomes =
-        list.map(running, fn(instance) {
-          upgrade_one_instance(
-            deps,
-            instance,
-            old_release.id,
-            new_release.id,
-            release_app,
-            old_vsn,
-            new_vsn,
-            package_ref,
-          )
-        })
-      Ok(outcomes)
+      hot_deploys.create(
+        deps.db,
+        hot_deploys.NewHotDeploy(
+          placement_id: placement.id,
+          from_release_id: old_release.id,
+          to_release_id: new_release.id,
+          release_app:,
+          from_vsn: old_vsn,
+          to_vsn: new_vsn,
+          package_source: package_ref.source,
+          package_sha256: package_ref.sha256,
+        ),
+      )
+      |> result.map_error(fn(err) {
+        case err {
+          hot_deploys.AlreadyActive -> RolloutInProgress
+          hot_deploys.CreateFailed(e) -> PersistenceFailed(string.inspect(e))
+        }
+      })
     }
   }
 }
@@ -745,171 +788,6 @@ fn build_and_upload_package(
   )
   let _ = simplifile.delete(tar_path)
   Ok(PackageRef(source: deps.package_url(deps.storage, key), sha256:))
-}
-
-fn upgrade_one_instance(
-  deps: Deps,
-  instance: instances.Instance,
-  old_release_id: ReleaseId,
-  new_release_id: ReleaseId,
-  release_app: String,
-  old_vsn: String,
-  new_vsn: String,
-  package_ref: PackageRef,
-) -> InstanceOutcome {
-  let result =
-    attempt_instance(
-      deps,
-      instance,
-      old_release_id,
-      new_release_id,
-      release_app,
-      old_vsn,
-      new_vsn,
-      package_ref,
-    )
-  InstanceOutcome(instance.id, instance.node_id, result)
-}
-
-fn attempt_instance(
-  deps: Deps,
-  instance: instances.Instance,
-  old_release_id: ReleaseId,
-  new_release_id: ReleaseId,
-  release_app: String,
-  old_vsn: String,
-  new_vsn: String,
-  package_ref: PackageRef,
-) -> node_agent_client.HotUpgradeResult {
-  case nodes.get_by_id(deps.db, instance.node_id) {
-    Error(err) ->
-      node_agent_client.UpgradeFailed(
-        "node lookup failed: " <> string.inspect(err),
-      )
-    Ok(node) ->
-      case
-        hot_upgrade_attempts.create(
-          deps.db,
-          instance.id,
-          old_release_id,
-          new_release_id,
-        )
-      {
-        Error(err) ->
-          node_agent_client.UpgradeFailed(
-            "could not record attempt: " <> string.inspect(err),
-          )
-        Ok(attempt) -> {
-          let client = deps.node_agent_client(node)
-          let vm_id = ids.instance_id_to_string(instance.id)
-          let outcome =
-            node_agent_client.hot_upgrade(
-              client,
-              vm_id,
-              node_agent_client.HotUpgradeRequest(
-                release_name: release_app,
-                current_vsn: old_vsn,
-                new_vsn:,
-                package_source: package_ref.source,
-                package_sha256: package_ref.sha256,
-              ),
-            )
-          record_outcome(deps, attempt, instance, new_release_id, outcome)
-        }
-      }
-  }
-}
-
-fn record_outcome(
-  deps: Deps,
-  attempt: hot_upgrade_attempts.Attempt,
-  instance: instances.Instance,
-  new_release_id: ReleaseId,
-  outcome: Result(
-    node_agent_client.HotUpgradeReply,
-    node_agent_client.ClientError,
-  ),
-) -> node_agent_client.HotUpgradeResult {
-  let db = deps.db
-  case outcome {
-    Ok(node_agent_client.HotUpgradeReply(result, events)) -> {
-      store_events(db, attempt, events)
-      case result {
-        node_agent_client.Permanent -> {
-          let _ =
-            hot_upgrade_attempts.update_status(
-              db,
-              attempt.id,
-              hot_upgrade_attempts.Permanent,
-              None,
-            )
-          let _ = instances.update_release(db, instance.id, new_release_id)
-          Nil
-        }
-        node_agent_client.RolledBack(reason) -> {
-          // The instance stays on its old release: no `update_release`.
-          let _ =
-            hot_upgrade_attempts.update_status(
-              db,
-              attempt.id,
-              hot_upgrade_attempts.RolledBack,
-              Some(reason),
-            )
-          Nil
-        }
-        node_agent_client.UpgradeFailed(reason) -> {
-          let _ =
-            hot_upgrade_attempts.update_status(
-              db,
-              attempt.id,
-              hot_upgrade_attempts.Failed,
-              Some(reason),
-            )
-          escalate_if_unrecoverable(deps, instance, reason)
-        }
-      }
-      result
-    }
-    Error(client_err) -> {
-      let reason = string.inspect(client_err)
-      let _ =
-        hot_upgrade_attempts.update_status(
-          db,
-          attempt.id,
-          hot_upgrade_attempts.Failed,
-          Some(reason),
-        )
-      node_agent_client.UpgradeFailed(reason)
-    }
-  }
-}
-
-/// Persists the guest agent's step log, numbered from 1. A failed write
-/// is dropped: losing a log line must not change the attempt's outcome.
-fn store_events(
-  db: pog.Connection,
-  attempt: hot_upgrade_attempts.Attempt,
-  events: List(String),
-) -> Nil {
-  list.index_map(events, fn(line, index) {
-    let #(phase, detail) = hot_upgrade_events.parse_line(line)
-    let _ = hot_upgrade_events.append(db, attempt.id, index + 1, phase, detail)
-    Nil
-  })
-  Nil
-}
-
-/// The guest agent marks failures it can't recover from (rollback failed,
-/// node left mid-upgrade) with `needs_cold_redeploy`.
-fn escalate_if_unrecoverable(
-  deps: Deps,
-  instance: instances.Instance,
-  reason: String,
-) -> Nil {
-  case string.contains(reason, "needs_cold_redeploy") {
-    True -> deps.on_needs_cold_redeploy(instance, reason)
-    False -> Nil
-  }
 }
 
 fn fetch_built_release(

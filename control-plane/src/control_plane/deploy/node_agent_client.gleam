@@ -153,54 +153,146 @@ pub type HotUpgradeRequest {
   )
 }
 
-pub type HotUpgradeResult {
-  /// `release_handler:install_release/2` and `make_permanent/1` both
-  /// succeeded, guest-side - the new code is live and durable across a
-  /// future restart.
+/// Where a VM's hot upgrade (or downgrade) stands, per node-agent's
+/// session for it - `GET /vms/:id/hot-upgrade`.
+pub type UpgradeStatus {
+  /// Still running: installing, soaking, or rolling back (the events say
+  /// which).
+  InProgress
+  /// Health gate passed and made permanent.
   Permanent
-  /// The guest agent (or node-agent's own relay to it) refused/failed
-  /// somewhere along the way - `reason` is whatever free-text detail
-  /// is available (node-agent's own error, or the guest agent's
-  /// `FAILED <reason>` line, passed through opaque exactly like
-  /// `VmStatus.Crashed`'s own reason).
-  UpgradeFailed(reason: String)
-  /// The new release installed but failed its post-upgrade health gate,
-  /// and the guest agent restored the previous release. The node is
-  /// healthy and still on the old release; `reason` lists which health
-  /// checks failed.
+  /// Failed its soak window (or the install), and the guest agent put
+  /// the previous release back: the node is healthy on the old release.
+  /// `reason` says what failed.
   RolledBack(reason: String)
+  /// Refused or failed. `reason` containing `needs_restart` means the
+  /// in-place rollback failed and the guest is stopping its node, so it
+  /// comes back on the still-permanent old release.
+  UpgradeFailed(reason: String)
+  /// The guest went away before a final reply - the node halted, or the
+  /// VM stopped, mid-upgrade.
+  Lost(reason: String)
 }
 
-/// What node-agent relayed back: the outcome plus every step the guest
-/// agent reported (`"<phase> <detail>"` lines, in order) - stored per
-/// attempt so operators can see why an upgrade ended the way it did.
-pub type HotUpgradeReply {
-  HotUpgradeReply(result: HotUpgradeResult, events: List(String))
+/// The session's target release, status and every event so far
+/// (`"<phase> <detail>"` lines, in order).
+pub type UpgradeProgress {
+  UpgradeProgress(
+    target_vsn: String,
+    status: UpgradeStatus,
+    events: List(String),
+  )
 }
 
-/// `POST /vms/:id/hot-upgrade` - relays a hot-upgrade package to the
-/// VM's own guest agent (`priv/guest_agent/gooey_upgrade_agent.erl`,
-/// running inside the tenant's own BEAM node) over node-agent's local
-/// link to that guest (see that module's own doc comment on why this
-/// has to go through node-agent rather than control-plane reaching the
-/// guest directly). Synchronous, like `start_vm`: node-agent doesn't
-/// return until the guest agent has replied with a final `OK`/`FAILED`
-/// line - there's no separate polling step the way `start_vm` needs
-/// `wait_for_healthy` for, since the guest agent's own reply already
-/// *is* the outcome, not just "request accepted."
-pub fn hot_upgrade(
+/// `POST /vms/:id/hot-upgrade` - hands a hot-upgrade package to the VM's
+/// own guest agent (`priv/guest_agent/gooey_upgrade_agent.erl`, running
+/// inside the tenant's own BEAM node) over node-agent's local link to
+/// that guest (see that module's own doc comment on why this has to go
+/// through node-agent rather than control-plane reaching the guest
+/// directly). Returns as soon as node-agent has started the relay -
+/// `InProgress` - or with a final status if it never got that far (the
+/// package couldn't be fetched). Poll `upgrade_progress` for the rest:
+/// the guest's soak window alone runs for a minute or more.
+pub fn start_hot_upgrade(
   client: Client,
   vm_id: String,
   request: HotUpgradeRequest,
-) -> Result(HotUpgradeReply, ClientError) {
+) -> Result(UpgradeStatus, ClientError) {
   use response <- result.try(send(
     client,
     http.Post,
     "/vms/" <> vm_id <> "/hot-upgrade",
     json.to_string(encode_hot_upgrade_request(request)),
   ))
+  started(response)
+}
+
+/// `POST /vms/:id/hot-downgrade` - rolls a release the node already made
+/// permanent back to `target_vsn` (a rollout halted on a later node).
+/// Same session and polling as a hot upgrade.
+pub fn start_hot_downgrade(
+  client: Client,
+  vm_id: String,
+  release_name: String,
+  current_vsn: String,
+  target_vsn: String,
+) -> Result(UpgradeStatus, ClientError) {
+  use response <- result.try(send(
+    client,
+    http.Post,
+    "/vms/" <> vm_id <> "/hot-downgrade",
+    json.to_string(
+      json.object([
+        #("release_name", json.string(release_name)),
+        #("current_vsn", json.string(current_vsn)),
+        #("target_vsn", json.string(target_vsn)),
+      ]),
+    ),
+  ))
+  started(response)
+}
+
+fn started(response: Response(String)) -> Result(UpgradeStatus, ClientError) {
   case response.status {
-    200 -> decode_hot_upgrade_result(response.body)
+    202 | 200 ->
+      decode_progress(response.body) |> result.map(fn(p) { p.status })
+    404 -> Error(NotFound)
+    409 -> Error(AlreadyExists)
+    status -> Error(UnexpectedResponse(status, response.body))
+  }
+}
+
+/// `GET /vms/:id/hot-upgrade` - the VM's latest upgrade or downgrade.
+/// `NotFound` when node-agent has no session for it (it restarted since):
+/// ask the guest itself with `release_status`.
+pub fn upgrade_progress(
+  client: Client,
+  vm_id: String,
+) -> Result(UpgradeProgress, ClientError) {
+  use response <- result.try(send(
+    client,
+    http.Get,
+    "/vms/" <> vm_id <> "/hot-upgrade",
+    "",
+  ))
+  case response.status {
+    200 -> decode_progress(response.body)
+    404 -> Error(NotFound)
+    status -> Error(UnexpectedResponse(status, response.body))
+  }
+}
+
+/// What the guest agent itself reports (`STATUS`): which release is
+/// current and permanent, whether an upgrade is running, and how the
+/// last one ended (`"<vsn>:<outcome>"`, `in_progress` if the node never
+/// finished it).
+pub type ReleaseStatus {
+  ReleaseStatus(current: String, permanent: String, busy: Bool, last: String)
+}
+
+/// `GET /vms/:id/release-status`.
+pub fn release_status(
+  client: Client,
+  vm_id: String,
+) -> Result(ReleaseStatus, ClientError) {
+  use response <- result.try(send(
+    client,
+    http.Get,
+    "/vms/" <> vm_id <> "/release-status",
+    "",
+  ))
+  case response.status {
+    200 -> {
+      let decoder = {
+        use current <- decode.field("current", decode.string)
+        use permanent <- decode.field("permanent", decode.string)
+        use busy <- decode.field("busy", decode.bool)
+        use last <- decode.field("last", decode.string)
+        decode.success(ReleaseStatus(current:, permanent:, busy:, last:))
+      }
+      json.parse(response.body, decoder)
+      |> result.map_error(fn(err) { DecodeFailed(string.inspect(err)) })
+    }
     404 -> Error(NotFound)
     status -> Error(UnexpectedResponse(status, response.body))
   }
@@ -216,10 +308,9 @@ fn encode_hot_upgrade_request(request: HotUpgradeRequest) -> Json {
   ])
 }
 
-fn decode_hot_upgrade_result(
-  body: String,
-) -> Result(HotUpgradeReply, ClientError) {
+fn decode_progress(body: String) -> Result(UpgradeProgress, ClientError) {
   let decoder = {
+    use target_vsn <- decode.optional_field("target_vsn", "", decode.string)
     use status <- decode.field("status", decode.string)
     use detail <- decode.field("detail", decode.string)
     use events <- decode.optional_field(
@@ -227,15 +318,23 @@ fn decode_hot_upgrade_result(
       [],
       decode.list(decode.string),
     )
-    decode.success(#(status, detail, events))
+    decode.success(UpgradeProgress(
+      target_vsn,
+      upgrade_status(status, detail),
+      events,
+    ))
   }
-  case json.parse(body, decoder) {
-    Ok(#("permanent", _, events)) -> Ok(HotUpgradeReply(Permanent, events))
-    Ok(#("rolled_back", detail, events)) ->
-      Ok(HotUpgradeReply(RolledBack(detail), events))
-    Ok(#(_, detail, events)) ->
-      Ok(HotUpgradeReply(UpgradeFailed(detail), events))
-    Error(err) -> Error(DecodeFailed(string.inspect(err)))
+  json.parse(body, decoder)
+  |> result.map_error(fn(err) { DecodeFailed(string.inspect(err)) })
+}
+
+fn upgrade_status(status: String, detail: String) -> UpgradeStatus {
+  case status {
+    "in_progress" -> InProgress
+    "permanent" -> Permanent
+    "rolled_back" -> RolledBack(detail)
+    "lost" -> Lost(detail)
+    _ -> UpgradeFailed(detail)
   }
 }
 

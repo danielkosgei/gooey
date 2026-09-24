@@ -138,6 +138,88 @@ group by node_id;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `count_failed_hot_deploys_to_release` query
+/// defined in `./src/control_plane/persistence/sql/count_failed_hot_deploys_to_release.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CountFailedHotDeploysToReleaseRow {
+  CountFailedHotDeploysToReleaseRow(failures: Int)
+}
+
+/// Earlier rollouts of this placement to this release that rolled back:
+/// a release that failed once isn't retried automatically.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn count_failed_hot_deploys_to_release(
+  db: pog.Connection,
+  placement_id: Uuid,
+  to_release_id: Uuid,
+) -> Result(pog.Returned(CountFailedHotDeploysToReleaseRow), pog.QueryError) {
+  let decoder = {
+    use failures <- decode.field(0, decode.int)
+    decode.success(CountFailedHotDeploysToReleaseRow(failures:))
+  }
+
+  "-- Earlier rollouts of this placement to this release that rolled back:
+-- a release that failed once isn't retried automatically.
+select count(*) as failures
+from hot_deploys
+where placement_id = $1
+  and to_release_id = $2
+  and status in ('rolled_back', 'rollback_failed');
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(placement_id)))
+  |> pog.parameter(pog.text(uuid.to_string(to_release_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `count_recent_hot_rollbacks` query
+/// defined in `./src/control_plane/persistence/sql/count_recent_hot_rollbacks.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CountRecentHotRollbacksRow {
+  CountRecentHotRollbacksRow(rollbacks: Int)
+}
+
+/// Rollouts of this placement that ended rolled back (or failing to roll
+/// back) within the last $2 seconds - the cooldown before another one.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn count_recent_hot_rollbacks(
+  db: pog.Connection,
+  placement_id: Uuid,
+  arg_2: Float,
+) -> Result(pog.Returned(CountRecentHotRollbacksRow), pog.QueryError) {
+  let decoder = {
+    use rollbacks <- decode.field(0, decode.int)
+    decode.success(CountRecentHotRollbacksRow(rollbacks:))
+  }
+
+  "-- Rollouts of this placement that ended rolled back (or failing to roll
+-- back) within the last $2 seconds - the cooldown before another one.
+select count(*) as rollbacks
+from hot_deploys
+where placement_id = $1
+  and status in ('rolled_back', 'rollback_failed')
+  and updated_at > (now() at time zone 'utc') - make_interval(secs => $2);
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(placement_id)))
+  |> pog.parameter(pog.float(arg_2))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_application` query
 /// defined in `./src/control_plane/persistence/sql/create_application.sql`.
 ///
@@ -284,6 +366,98 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.execute(db)
 }
 
+/// A row you get from running the `create_hot_deploy` query
+/// defined in `./src/control_plane/persistence/sql/create_hot_deploy.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateHotDeployRow {
+  CreateHotDeployRow(
+    id: Uuid,
+    placement_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    release_app: String,
+    from_vsn: String,
+    to_vsn: String,
+    package_source: String,
+    package_sha256: String,
+    status: HotUpgradeStatus,
+    reason: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Starts a hot rollout at 'upgrading'. Fails on the partial unique index
+/// if the placement already has an active one - the deploy lock.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_hot_deploy(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Uuid,
+  arg_3: Uuid,
+  arg_4: String,
+  arg_5: String,
+  arg_6: String,
+  arg_7: String,
+  arg_8: String,
+) -> Result(pog.Returned(CreateHotDeployRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use release_app <- decode.field(4, decode.string)
+    use from_vsn <- decode.field(5, decode.string)
+    use to_vsn <- decode.field(6, decode.string)
+    use package_source <- decode.field(7, decode.string)
+    use package_sha256 <- decode.field(8, decode.string)
+    use status <- decode.field(9, hot_upgrade_status_decoder())
+    use reason <- decode.field(10, decode.optional(decode.string))
+    use created_at <- decode.field(11, pog.timestamp_decoder())
+    use updated_at <- decode.field(12, pog.timestamp_decoder())
+    decode.success(CreateHotDeployRow(
+      id:,
+      placement_id:,
+      from_release_id:,
+      to_release_id:,
+      release_app:,
+      from_vsn:,
+      to_vsn:,
+      package_source:,
+      package_sha256:,
+      status:,
+      reason:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Starts a hot rollout at 'upgrading'. Fails on the partial unique index
+-- if the placement already has an active one - the deploy lock.
+insert into hot_deploys
+  (placement_id, from_release_id, to_release_id, release_app, from_vsn, to_vsn, package_source, package_sha256)
+values ($1, $2, $3, $4, $5, $6, $7, $8)
+returning id, placement_id, from_release_id, to_release_id, release_app, from_vsn, to_vsn, package_source, package_sha256, status, reason, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_3)))
+  |> pog.parameter(pog.text(arg_4))
+  |> pog.parameter(pog.text(arg_5))
+  |> pog.parameter(pog.text(arg_6))
+  |> pog.parameter(pog.text(arg_7))
+  |> pog.parameter(pog.text(arg_8))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_hot_upgrade_attempt` query
 /// defined in `./src/control_plane/persistence/sql/create_hot_upgrade_attempt.sql`.
 ///
@@ -350,6 +524,72 @@ returning id, instance_id, from_release_id, to_release_id, status, detail, creat
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
   |> pog.parameter(pog.text(uuid.to_string(arg_2)))
   |> pog.parameter(pog.text(uuid.to_string(arg_3)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `create_hot_upgrade_attempt_for_deploy` query
+/// defined in `./src/control_plane/persistence/sql/create_hot_upgrade_attempt_for_deploy.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateHotUpgradeAttemptForDeployRow {
+  CreateHotUpgradeAttemptForDeployRow(
+    id: Uuid,
+    instance_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    status: HotUpgradeStatus,
+    detail: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Records one instance's attempt within a hot rollout.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_hot_upgrade_attempt_for_deploy(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Uuid,
+  arg_3: Uuid,
+  arg_4: Uuid,
+) -> Result(pog.Returned(CreateHotUpgradeAttemptForDeployRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
+    use detail <- decode.field(5, decode.optional(decode.string))
+    use created_at <- decode.field(6, pog.timestamp_decoder())
+    use updated_at <- decode.field(7, pog.timestamp_decoder())
+    decode.success(CreateHotUpgradeAttemptForDeployRow(
+      id:,
+      instance_id:,
+      from_release_id:,
+      to_release_id:,
+      status:,
+      detail:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Records one instance's attempt within a hot rollout.
+insert into hot_upgrade_attempts (instance_id, from_release_id, to_release_id, hot_deploy_id)
+values ($1, $2, $3, $4)
+returning id, instance_id, from_release_id, to_release_id, status, detail, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_3)))
+  |> pog.parameter(pog.text(uuid.to_string(arg_4)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -861,6 +1101,81 @@ where id = $1;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `get_hot_deploy` query
+/// defined in `./src/control_plane/persistence/sql/get_hot_deploy.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetHotDeployRow {
+  GetHotDeployRow(
+    id: Uuid,
+    placement_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    release_app: String,
+    from_vsn: String,
+    to_vsn: String,
+    package_source: String,
+    package_sha256: String,
+    status: HotUpgradeStatus,
+    reason: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Runs the `get_hot_deploy` query
+/// defined in `./src/control_plane/persistence/sql/get_hot_deploy.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_hot_deploy(
+  db: pog.Connection,
+  arg_1: Uuid,
+) -> Result(pog.Returned(GetHotDeployRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use release_app <- decode.field(4, decode.string)
+    use from_vsn <- decode.field(5, decode.string)
+    use to_vsn <- decode.field(6, decode.string)
+    use package_source <- decode.field(7, decode.string)
+    use package_sha256 <- decode.field(8, decode.string)
+    use status <- decode.field(9, hot_upgrade_status_decoder())
+    use reason <- decode.field(10, decode.optional(decode.string))
+    use created_at <- decode.field(11, pog.timestamp_decoder())
+    use updated_at <- decode.field(12, pog.timestamp_decoder())
+    decode.success(GetHotDeployRow(
+      id:,
+      placement_id:,
+      from_release_id:,
+      to_release_id:,
+      release_app:,
+      from_vsn:,
+      to_vsn:,
+      package_source:,
+      package_sha256:,
+      status:,
+      reason:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "select id, placement_id, from_release_id, to_release_id, release_app, from_vsn, to_vsn, package_source, package_sha256, status, reason, created_at, updated_at
+from hot_deploys
+where id = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `get_instance_by_id` query
 /// defined in `./src/control_plane/persistence/sql/get_instance_by_id.sql`.
 ///
@@ -1042,6 +1357,65 @@ pub fn get_organization_by_id(
   "-- Fetch a single organization by id.
 select id, name, owner_user_id, created_at
 from organizations
+where id = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `get_placement_by_id` query
+/// defined in `./src/control_plane/persistence/sql/get_placement_by_id.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetPlacementByIdRow {
+  GetPlacementByIdRow(
+    id: Uuid,
+    app_id: Uuid,
+    region_id: Uuid,
+    desired_release_id: Uuid,
+    desired_replica_count: Int,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// One Placement by id - how a resumed hot rollout finds the placement it
+/// belongs to.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_placement_by_id(
+  db: pog.Connection,
+  arg_1: Uuid,
+) -> Result(pog.Returned(GetPlacementByIdRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use app_id <- decode.field(1, uuid_decoder())
+    use region_id <- decode.field(2, uuid_decoder())
+    use desired_release_id <- decode.field(3, uuid_decoder())
+    use desired_replica_count <- decode.field(4, decode.int)
+    use created_at <- decode.field(5, pog.timestamp_decoder())
+    use updated_at <- decode.field(6, pog.timestamp_decoder())
+    decode.success(GetPlacementByIdRow(
+      id:,
+      app_id:,
+      region_id:,
+      desired_release_id:,
+      desired_replica_count:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- One Placement by id - how a resumed hot rollout finds the placement it
+-- belongs to.
+select id, app_id, region_id, desired_release_id, desired_replica_count, created_at, updated_at
+from placements
 where id = $1;
 "
   |> pog.query
@@ -1303,6 +1677,80 @@ where release_id = $1;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_active_hot_deploys` query
+/// defined in `./src/control_plane/persistence/sql/list_active_hot_deploys.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListActiveHotDeploysRow {
+  ListActiveHotDeploysRow(
+    id: Uuid,
+    placement_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    release_app: String,
+    from_vsn: String,
+    to_vsn: String,
+    package_source: String,
+    package_sha256: String,
+    status: HotUpgradeStatus,
+    reason: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Rollouts a control-plane restart left mid-way, to resume.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_active_hot_deploys(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListActiveHotDeploysRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use release_app <- decode.field(4, decode.string)
+    use from_vsn <- decode.field(5, decode.string)
+    use to_vsn <- decode.field(6, decode.string)
+    use package_source <- decode.field(7, decode.string)
+    use package_sha256 <- decode.field(8, decode.string)
+    use status <- decode.field(9, hot_upgrade_status_decoder())
+    use reason <- decode.field(10, decode.optional(decode.string))
+    use created_at <- decode.field(11, pog.timestamp_decoder())
+    use updated_at <- decode.field(12, pog.timestamp_decoder())
+    decode.success(ListActiveHotDeploysRow(
+      id:,
+      placement_id:,
+      from_release_id:,
+      to_release_id:,
+      release_app:,
+      from_vsn:,
+      to_vsn:,
+      package_source:,
+      package_sha256:,
+      status:,
+      reason:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Rollouts a control-plane restart left mid-way, to resume.
+select id, placement_id, from_release_id, to_release_id, release_app, from_vsn, to_vsn, package_source, package_sha256, status, reason, created_at, updated_at
+from hot_deploys
+where status in ('upgrading', 'soaking', 'rolling_back')
+order by created_at asc;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_all_nodes` query
 /// defined in `./src/control_plane/persistence/sql/list_all_nodes.sql`.
 ///
@@ -1389,6 +1837,67 @@ where decommissioned_at is null
 order by created_at desc;
 "
   |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `list_hot_upgrade_attempts_for_deploy` query
+/// defined in `./src/control_plane/persistence/sql/list_hot_upgrade_attempts_for_deploy.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListHotUpgradeAttemptsForDeployRow {
+  ListHotUpgradeAttemptsForDeployRow(
+    id: Uuid,
+    instance_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    status: HotUpgradeStatus,
+    detail: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// One rollout's per-instance attempts, in the order they started.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_hot_upgrade_attempts_for_deploy(
+  db: pog.Connection,
+  hot_deploy_id: Uuid,
+) -> Result(pog.Returned(ListHotUpgradeAttemptsForDeployRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use status <- decode.field(4, hot_upgrade_status_decoder())
+    use detail <- decode.field(5, decode.optional(decode.string))
+    use created_at <- decode.field(6, pog.timestamp_decoder())
+    use updated_at <- decode.field(7, pog.timestamp_decoder())
+    decode.success(ListHotUpgradeAttemptsForDeployRow(
+      id:,
+      instance_id:,
+      from_release_id:,
+      to_release_id:,
+      status:,
+      detail:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- One rollout's per-instance attempts, in the order they started.
+select id, instance_id, from_release_id, to_release_id, status, detail, created_at, updated_at
+from hot_upgrade_attempts
+where hot_deploy_id = $1
+order by created_at asc, id asc;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(hot_deploy_id)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -1963,6 +2472,88 @@ returning id, org_id, name, created_at;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `update_hot_deploy_status` query
+/// defined in `./src/control_plane/persistence/sql/update_hot_deploy_status.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type UpdateHotDeployStatusRow {
+  UpdateHotDeployStatusRow(
+    id: Uuid,
+    placement_id: Uuid,
+    from_release_id: Uuid,
+    to_release_id: Uuid,
+    release_app: String,
+    from_vsn: String,
+    to_vsn: String,
+    package_source: String,
+    package_sha256: String,
+    status: HotUpgradeStatus,
+    reason: Option(String),
+    created_at: Timestamp,
+    updated_at: Timestamp,
+  )
+}
+
+/// Moves a hot rollout to its next state (see the create_hot_deploys
+/// migration), with the reason when it ends anywhere but committed.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn update_hot_deploy_status(
+  db: pog.Connection,
+  id: Uuid,
+  arg_2: HotUpgradeStatus,
+  arg_3: String,
+) -> Result(pog.Returned(UpdateHotDeployStatusRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use placement_id <- decode.field(1, uuid_decoder())
+    use from_release_id <- decode.field(2, uuid_decoder())
+    use to_release_id <- decode.field(3, uuid_decoder())
+    use release_app <- decode.field(4, decode.string)
+    use from_vsn <- decode.field(5, decode.string)
+    use to_vsn <- decode.field(6, decode.string)
+    use package_source <- decode.field(7, decode.string)
+    use package_sha256 <- decode.field(8, decode.string)
+    use status <- decode.field(9, hot_upgrade_status_decoder())
+    use reason <- decode.field(10, decode.optional(decode.string))
+    use created_at <- decode.field(11, pog.timestamp_decoder())
+    use updated_at <- decode.field(12, pog.timestamp_decoder())
+    decode.success(UpdateHotDeployStatusRow(
+      id:,
+      placement_id:,
+      from_release_id:,
+      to_release_id:,
+      release_app:,
+      from_vsn:,
+      to_vsn:,
+      package_source:,
+      package_sha256:,
+      status:,
+      reason:,
+      created_at:,
+      updated_at:,
+    ))
+  }
+
+  "-- Moves a hot rollout to its next state (see the create_hot_deploys
+-- migration), with the reason when it ends anywhere but committed.
+update hot_deploys
+set status = $2, reason = $3, updated_at = (now() at time zone 'utc')
+where id = $1
+returning id, placement_id, from_release_id, to_release_id, release_app, from_vsn, to_vsn, package_source, package_sha256, status, reason, created_at, updated_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(id)))
+  |> pog.parameter(hot_upgrade_status_encoder(arg_2))
+  |> pog.parameter(pog.text(arg_3))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `update_hot_upgrade_attempt_status` query
 /// defined in `./src/control_plane/persistence/sql/update_hot_upgrade_attempt_status.sql`.
 ///
@@ -2420,6 +3011,10 @@ returning id, app_id, region_id, desired_release_id, desired_replica_count, crea
 /// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
 ///
 pub type HotUpgradeStatus {
+  RollbackFailed
+  RollingBack
+  Soaking
+  Upgrading
   RolledBack
   Errored
   Permanent
@@ -2430,17 +3025,25 @@ pub type HotUpgradeStatus {
 fn hot_upgrade_status_decoder() -> decode.Decoder(HotUpgradeStatus) {
   use hot_upgrade_status <- decode.then(decode.string)
   case hot_upgrade_status {
+    "rollback_failed" -> decode.success(RollbackFailed)
+    "rolling_back" -> decode.success(RollingBack)
+    "soaking" -> decode.success(Soaking)
+    "upgrading" -> decode.success(Upgrading)
     "rolled_back" -> decode.success(RolledBack)
     "errored" -> decode.success(Errored)
     "permanent" -> decode.success(Permanent)
     "installed" -> decode.success(Installed)
     "queued" -> decode.success(Queued)
-    _ -> decode.failure(RolledBack, "HotUpgradeStatus")
+    _ -> decode.failure(RollbackFailed, "HotUpgradeStatus")
   }
 }
 
 fn hot_upgrade_status_encoder(hot_upgrade_status) -> pog.Value {
   case hot_upgrade_status {
+    RollbackFailed -> "rollback_failed"
+    RollingBack -> "rolling_back"
+    Soaking -> "soaking"
+    Upgrading -> "upgrading"
     RolledBack -> "rolled_back"
     Errored -> "errored"
     Permanent -> "permanent"
