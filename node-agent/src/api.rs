@@ -11,6 +11,7 @@
 use crate::hotupgrade;
 use crate::image_cache::{ImageCache, ImageKind};
 use crate::http;
+use crate::upgrade_sessions::Sessions;
 use crate::vm_manager::{VmConfig, VmError, VmManager, VmStatus};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -27,19 +28,25 @@ use std::time::Duration;
 /// way there would be for a shared host process.
 const GUEST_AGENT_PORT: u16 = 4499;
 
-const HOT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per read from the guest, not per upgrade: it only has to outlast the
+/// longest silent phase, the soak window (60s by default, configurable).
+const HOT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(600);
+
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn serve(
     listener: TcpListener,
     manager: Arc<VmManager>,
     image_cache: ImageCache,
 ) -> io::Result<()> {
+    let sessions = Sessions::default();
     for stream in listener.incoming() {
         let stream = stream?;
         let manager = Arc::clone(&manager);
         let image_cache = image_cache.clone();
+        let sessions = sessions.clone();
         thread::spawn(move || {
-            if let Err(e) = handle_connection(stream, &manager, &image_cache) {
+            if let Err(e) = handle_connection(stream, &manager, &image_cache, &sessions) {
                 eprintln!("node-agent: error handling request: {e}");
             }
         });
@@ -51,9 +58,10 @@ fn handle_connection(
     mut stream: TcpStream,
     manager: &VmManager,
     image_cache: &ImageCache,
+    sessions: &Sessions,
 ) -> io::Result<()> {
     let request = http::read_request(&mut stream)?;
-    let (status, body) = route(&request, manager, image_cache);
+    let (status, body) = route(&request, manager, image_cache, sessions);
     http::write_response(&mut stream, status, &body)
 }
 
@@ -101,6 +109,31 @@ struct HotUpgradeApiRequest {
 /// still a `200` - the HTTP request itself succeeded; what failed is
 /// the *upgrade*, exactly the same "well-formed body describes the
 /// outcome" shape `VmSummary`'s own `Crashed(reason)` already uses.
+#[derive(Deserialize)]
+struct HotDowngradeApiRequest {
+    release_name: String,
+    current_vsn: String,
+    target_vsn: String,
+}
+
+/// `GET /vms/:id/hot-upgrade`'s body: `HotUpgradeApiResponse` plus the
+/// release the session is moving to.
+#[derive(Serialize)]
+struct HotUpgradeProgress {
+    target_vsn: String,
+    status: String,
+    detail: String,
+    events: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ReleaseStatusResponse {
+    current: String,
+    permanent: String,
+    busy: bool,
+    last: String,
+}
+
 #[derive(Serialize)]
 struct HotUpgradeApiResponse {
     status: String,
@@ -108,11 +141,16 @@ struct HotUpgradeApiResponse {
     events: Vec<String>,
 }
 
+/// `POST /vms/:id/hot-upgrade`: fetches and verifies the package, then
+/// relays it to the guest agent in the background (`upgrade_sessions`).
+/// `202` with status `in_progress` once started; poll `GET` on the same
+/// path for events and the outcome. `409` if one is already running.
 fn hot_upgrade_vm(
     vm_id: &str,
     body: &[u8],
     manager: &VmManager,
     image_cache: &ImageCache,
+    sessions: &Sessions,
 ) -> (u16, Vec<u8>) {
     let request: HotUpgradeApiRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -130,73 +168,144 @@ fn hot_upgrade_vm(
         &request.package_sha256,
     ) {
         Ok(path) => path,
-        Err(e) => {
-            return json(
-                200,
-                &HotUpgradeApiResponse {
-                    status: "failed".to_string(),
-                    detail: format!("package fetch failed: {e}"),
-                    events: Vec::new(),
-                },
-            );
-        }
+        Err(e) => return finished("failed", format!("package fetch failed: {e}")),
     };
     let package = match std::fs::read(&package_path) {
         Ok(bytes) => bytes,
-        Err(e) => {
-            return json(
-                200,
-                &HotUpgradeApiResponse {
-                    status: "failed".to_string(),
-                    detail: format!("could not read cached package: {e}"),
-                    events: Vec::new(),
-                },
-            );
-        }
+        Err(e) => return finished("failed", format!("could not read cached package: {e}")),
     };
 
-    let upgrade_request = hotupgrade::UpgradeRequest {
-        release_name: &request.release_name,
-        current_vsn: &request.current_vsn,
-        new_vsn: request.new_vsn,
-        package: &package,
-    };
+    let target = request.new_vsn.clone();
+    let started = sessions.start(vm_id, &target, move |on_event| {
+        let upgrade_request = hotupgrade::UpgradeRequest {
+            release_name: &request.release_name,
+            current_vsn: &request.current_vsn,
+            new_vsn: request.new_vsn.clone(),
+            package: &package,
+        };
+        hotupgrade::send_upgrade(&guest_ip, GUEST_AGENT_PORT, &upgrade_request, HOT_UPGRADE_TIMEOUT, on_event)
+    });
+    started_or_busy(started)
+}
 
-    match hotupgrade::send_upgrade(&guest_ip, GUEST_AGENT_PORT, &upgrade_request, HOT_UPGRADE_TIMEOUT) {
-        Ok(report) => {
-            let (status, detail) = match report.outcome {
-                hotupgrade::Outcome::Permanent => ("permanent", String::new()),
-                hotupgrade::Outcome::RolledBack(reasons) => ("rolled_back", reasons),
-                hotupgrade::Outcome::Failed(reason) => ("failed", reason),
-            };
-            json(
-                200,
-                &HotUpgradeApiResponse {
-                    status: status.to_string(),
-                    detail,
-                    events: report.events,
-                },
-            )
-        }
-        Err(e) => json(
-            200,
+/// `POST /vms/:id/hot-downgrade`: rolls a release that was already made
+/// permanent back (see `hotupgrade::send_downgrade`) - same session and
+/// polling as a hot upgrade.
+fn hot_downgrade_vm(vm_id: &str, body: &[u8], manager: &VmManager, sessions: &Sessions) -> (u16, Vec<u8>) {
+    let request: HotDowngradeApiRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return error(400, &format!("invalid request body: {e}")),
+    };
+    let guest_ip = match manager.guest_ip(vm_id) {
+        Some(ip) => ip,
+        None => return error(404, "no such running VM"),
+    };
+    let target = request.target_vsn.clone();
+    let started = sessions.start(vm_id, &target, move |on_event| {
+        hotupgrade::send_downgrade(
+            &guest_ip,
+            GUEST_AGENT_PORT,
+            &request.release_name,
+            &request.current_vsn,
+            &request.target_vsn,
+            HOT_UPGRADE_TIMEOUT,
+            on_event,
+        )
+    });
+    started_or_busy(started)
+}
+
+fn started_or_busy(started: bool) -> (u16, Vec<u8>) {
+    if started {
+        json(
+            202,
             &HotUpgradeApiResponse {
-                status: "failed".to_string(),
-                detail: e.to_string(),
+                status: "in_progress".to_string(),
+                detail: String::new(),
                 events: Vec::new(),
             },
-        ),
+        )
+    } else {
+        error(409, "a hot upgrade is already running for this VM")
     }
 }
 
-fn route(request: &http::Request, manager: &VmManager, image_cache: &ImageCache) -> (u16, Vec<u8>) {
+/// An attempt that ended before it was ever handed to the guest.
+fn finished(status: &str, detail: String) -> (u16, Vec<u8>) {
+    json(
+        200,
+        &HotUpgradeApiResponse {
+            status: status.to_string(),
+            detail,
+            events: Vec::new(),
+        },
+    )
+}
+
+/// `GET /vms/:id/hot-upgrade`: the VM's latest upgrade or downgrade -
+/// events so far, and its status (`in_progress`, `permanent`,
+/// `rolled_back`, `failed`, or `lost` when the guest went away before a
+/// final reply). `404` if this agent has none (e.g. it restarted since).
+fn hot_upgrade_progress(vm_id: &str, sessions: &Sessions) -> (u16, Vec<u8>) {
+    match sessions.get(vm_id) {
+        Some(session) => json(
+            200,
+            &HotUpgradeProgress {
+                target_vsn: session.target_vsn,
+                status: session.status.name().to_string(),
+                detail: session.status.detail(),
+                events: session.events,
+            },
+        ),
+        None => error(404, "no hot upgrade for this VM"),
+    }
+}
+
+/// `GET /vms/:id/release-status`: the guest agent's own view - which
+/// release is current and permanent, whether an upgrade is running, and
+/// how the last one ended. `502` if the guest can't be reached.
+fn release_status(vm_id: &str, manager: &VmManager) -> (u16, Vec<u8>) {
+    let guest_ip = match manager.guest_ip(vm_id) {
+        Some(ip) => ip,
+        None => return error(404, "no such running VM"),
+    };
+    match hotupgrade::query_status(&guest_ip, GUEST_AGENT_PORT, STATUS_TIMEOUT) {
+        Ok(status) => json(
+            200,
+            &ReleaseStatusResponse {
+                current: status.current,
+                permanent: status.permanent,
+                busy: status.busy,
+                last: status.last,
+            },
+        ),
+        Err(e) => error(502, &e.to_string()),
+    }
+}
+
+fn route(
+    request: &http::Request,
+    manager: &VmManager,
+    image_cache: &ImageCache,
+    sessions: &Sessions,
+) -> (u16, Vec<u8>) {
     let (path, query) = split_query(&request.path);
 
     match (request.method.as_str(), path) {
         ("GET", "/healthz") => (200, br#"{"ok":true}"#.to_vec()),
         ("POST", p) if p.starts_with("/vms/") && p.ends_with("/hot-upgrade") => {
             let vm_id = &p["/vms/".len()..p.len() - "/hot-upgrade".len()];
-            hot_upgrade_vm(vm_id, &request.body, manager, image_cache)
+            hot_upgrade_vm(vm_id, &request.body, manager, image_cache, sessions)
+        }
+        ("GET", p) if p.starts_with("/vms/") && p.ends_with("/hot-upgrade") => {
+            hot_upgrade_progress(&p["/vms/".len()..p.len() - "/hot-upgrade".len()], sessions)
+        }
+        ("POST", p) if p.starts_with("/vms/") && p.ends_with("/hot-downgrade") => {
+            let vm_id = &p["/vms/".len()..p.len() - "/hot-downgrade".len()];
+            hot_downgrade_vm(vm_id, &request.body, manager, sessions)
+        }
+        ("GET", p) if p.starts_with("/vms/") && p.ends_with("/release-status") => {
+            release_status(&p["/vms/".len()..p.len() - "/release-status".len()], manager)
         }
         ("GET", "/vms") => {
             let vms: Vec<VmSummary> = manager
@@ -456,42 +565,66 @@ mod tests {
         assert_eq!(response.status, 404);
     }
 
+    /// Reads what a client sent until a quiet gap, not "until a short
+    /// read" - the client's header and package bytes can arrive as two
+    /// separate TCP reads even on loopback (see hotupgrade.rs's own
+    /// `read_until_quiet` for the same fix on that side).
+    fn read_request_bytes(conn: &mut TcpStream) -> Vec<u8> {
+        conn.set_read_timeout(Some(std::time::Duration::from_millis(300)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let mut received = Vec::new();
+        loop {
+            match conn.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    if !received.is_empty() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        received
+    }
+
+    /// Polls `GET /vms/:id/hot-upgrade` until the session has an outcome.
+    fn poll_until_done(addr: std::net::SocketAddr, vm_id: &str) -> serde_json::Value {
+        for _ in 0..200 {
+            let response = request(addr, "GET", &format!("/vms/{vm_id}/hot-upgrade"), b"");
+            assert_eq!(response.status, 200);
+            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            if body["status"] != "in_progress" {
+                return body;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("hot upgrade never finished");
+    }
+
+    /// The whole relay surface against one fake guest agent, standing in
+    /// on the guest agent's own fixed port (`GUEST_AGENT_PORT`) - one test,
+    /// so nothing else in the crate binds that port concurrently. The
+    /// guest answers, in order: the upgrade, a STATUS, and a downgrade.
     #[test]
-    fn hot_upgrade_relays_the_package_and_reports_the_guest_agents_own_reply() {
-        // A real (fake) guest agent, standing in on the guest agent's
-        // own fixed port - see this module's own `GUEST_AGENT_PORT`.
-        // Only this one test in the whole crate binds it, so no
-        // cross-test port collision under `cargo test`'s default
-        // parallelism.
+    fn hot_upgrade_status_and_downgrade_are_relayed_to_the_guest_agent() {
         let guest_listener = TcpListener::bind(("127.0.0.1", GUEST_AGENT_PORT)).unwrap();
         let guest = thread::spawn(move || {
-            let (mut conn, _) = guest_listener.accept().unwrap();
-            // Reads until a quiet gap, not "until a short read" - the
-            // client's header and package bytes can arrive as two
-            // separate TCP reads even on loopback, which made a
-            // short-read-means-done heuristic here genuinely flaky
-            // (found for real, not hypothetical - see hotupgrade.rs's
-            // own `read_until_quiet` for the same fix on that side).
-            conn.set_read_timeout(Some(std::time::Duration::from_millis(300)))
-                .unwrap();
-            let mut buf = [0u8; 4096];
+            let replies: [&[u8]; 3] = [
+                b"EVENT installed ms=6\nEVENT soaking window_ms=100\nOK 1.0.1\n",
+                b"STATUS current=1.0.1 permanent=1.0.1 busy=false last=1.0.1:permanent\n",
+                b"EVENT downgrade_started from=1.0.1 to=1.0.0\nOK 1.0.0\n",
+            ];
             let mut received = Vec::new();
-            loop {
-                match conn.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => received.extend_from_slice(&buf[..n]),
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut =>
-                    {
-                        if !received.is_empty() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+            for reply in replies {
+                let (mut conn, _) = guest_listener.accept().unwrap();
+                received.push(read_request_bytes(&mut conn));
+                conn.write_all(reply).unwrap();
             }
-            conn.write_all(b"EVENT installed ms=6\nOK 1.0.1\n").unwrap();
             received
         });
 
@@ -503,6 +636,9 @@ mod tests {
         let manager = Arc::new(VmManager::new(Arc::new(launcher)));
         manager.start_vm(config("vm-hotupgrade-1")).unwrap();
         let (addr, _manager) = start_test_server_with_manager(manager);
+
+        // Nothing started yet.
+        assert_eq!(request(addr, "GET", "/vms/vm-hotupgrade-1/hot-upgrade", b"").status, 404);
 
         // The package source is a real `file://` path - `ImageCache`
         // fetches and verifies it exactly like a boot-time image, the
@@ -530,17 +666,42 @@ mod tests {
             sha256
         );
         let response = request(addr, "POST", "/vms/vm-hotupgrade-1/hot-upgrade", body.as_bytes());
-        assert_eq!(response.status, 200);
-        let response_json: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(response_json["status"], "permanent");
-        assert_eq!(response_json["events"][0], "installed ms=6");
+        assert_eq!(response.status, 202);
+        let started: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(started["status"], "in_progress");
+
+        let done = poll_until_done(addr, "vm-hotupgrade-1");
+        assert_eq!(done["status"], "permanent");
+        assert_eq!(done["target_vsn"], "1.0.1");
+        assert_eq!(done["events"][0], "installed ms=6");
+        assert_eq!(done["events"][1], "soaking window_ms=100");
+
+        let status = request(addr, "GET", "/vms/vm-hotupgrade-1/release-status", b"");
+        assert_eq!(status.status, 200);
+        let status: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(status["permanent"], "1.0.1");
+        assert_eq!(status["busy"], false);
+        assert_eq!(status["last"], "1.0.1:permanent");
+
+        let downgrade = request(
+            addr,
+            "POST",
+            "/vms/vm-hotupgrade-1/hot-downgrade",
+            br#"{"release_name":"myapp","current_vsn":"1.0.1","target_vsn":"1.0.0"}"#,
+        );
+        assert_eq!(downgrade.status, 202);
+        let done = poll_until_done(addr, "vm-hotupgrade-1");
+        assert_eq!(done["status"], "permanent");
+        assert_eq!(done["events"][0], "downgrade_started from=1.0.1 to=1.0.0");
 
         let received = guest.join().unwrap();
-        let received_str = String::from_utf8_lossy(&received);
-        assert!(received_str.starts_with(&format!(
+        let upgrade_sent = String::from_utf8_lossy(&received[0]);
+        assert!(upgrade_sent.starts_with(&format!(
             "HOTUPGRADE myapp 1.0.0 1.0.1 {}\n",
             package_bytes.len()
         )));
-        assert!(received_str.ends_with("fake-hot-upgrade-package-bytes"));
+        assert!(upgrade_sent.ends_with("fake-hot-upgrade-package-bytes"));
+        assert_eq!(received[1], b"STATUS\n");
+        assert_eq!(received[2], b"DOWNGRADE myapp 1.0.1 1.0.0\n");
     }
 }
