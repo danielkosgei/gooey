@@ -58,6 +58,45 @@ wants to sum it before calling `start_vm` at all, and `start_vm` itself
 is the natural place to add a hard rejection once there's a policy for
 what "full" means. Not designing that policy now, per the task brief.
 
+### 1d. Every VM boots its own copy of the rootfs
+
+The rootfs is attached read-write - it is the guest's root filesystem,
+and the hot-upgrade guest agent writes its `releases/`, `versions/` and
+`current-lib/` under `/release`. Attaching `ImageCache`'s cached file
+itself (as this agent originally did) meant guest writes changed the
+bytes cached under a sha256 that no longer matched them, and two VMs from
+the same image mounted one ext4 file read-write at once. So `launch`
+copies the cached rootfs to `<runtime_dir>/<vm_id>.rootfs.ext4`
+(`vm_rootfs.rs`), attaches that, and `cleanup` deletes it; cached images
+are stored read-only (0444) so nothing can alter them again. The erts
+drive stays shared and read-only.
+
+- **How it copies**: a reflink (`FICLONE`) first - constant time, blocks
+  only duplicated when the guest writes them - on filesystems that
+  support it (btrfs, XFS with reflink) when the runtime dir and image
+  cache are on the same filesystem; otherwise an in-kernel
+  `copy_file_range` copy.
+- **Cost**: a real image-pipeline rootfs is 20 MiB (init, busybox, glibc
+  closure, one release; the ~50 MiB runtime lives on the erts drive).
+  Measured with the real `rootfs.ext4`, 21 copies each (WSL2, page cache
+  warm, as it is right after `ensure_cached`): median 24 ms on ext4 (max
+  202 ms when writeback kicked in), 12 ms on tmpfs. Reflink wasn't
+  measured (no reflink filesystem available); it doesn't depend on image
+  size. Disk: one rootfs-sized file per running VM, freed on stop.
+- **Boot time**: unaffected by definition - image-pipeline's <300ms
+  target (`verify/boot-time-test.sh`) is measured from `InstanceStart`
+  to init's first console line, and the copy happens before Firecracker
+  is even spawned. It adds to `POST /vms` latency instead.
+- **Consequence**: a VM's root disk is ephemeral. Whatever the guest
+  wrote is gone once it stops, and a restart boots the pristine image -
+  including a release that was hot-upgraded while it ran, which comes
+  back on the release baked into its image.
+- **Pre-existing caches**: images cached by an older node-agent may
+  already have been written to by a guest. They're made read-only on
+  their next use but not re-hashed (that would cost a full sha256 of
+  every image on every start); clear the image cache directory once
+  after upgrading node-agent.
+
 ## 2. Architecture
 
 ```
@@ -70,6 +109,7 @@ vm_manager.rs     <- registry: start/stop/status, exit-event bookkeeping
   FirecrackerLauncher (real)                          FakeLauncher (tests)
   |
   |-- image_cache.rs   fetch/verify/cache kernel+rootfs+erts by sha256
+  |-- vm_rootfs.rs     per-VM writable copy of the cached rootfs
   |-- network.rs        create/delete tap device, VM addressing
   |-- process.rs         spawn firecracker, monitor for exit
   |-- firecracker.rs      the UDS API client (boot-source, drives, ...)
@@ -94,7 +134,7 @@ speaks - Firecracker's, and its own - is small, synchronous, and always
 sends a `Content-Length` body. No chunked encoding, no keep-alive, no
 async runtime needed. Kept dependency-light on purpose for an
 infrastructure agent: `serde`/`serde_json` (JSON), `sha2` (checksums),
-`libc` (`kill(2)` for process signalling) are the only three real
+`libc` (`kill(2)`, and the tap and `FICLONE` ioctls) are the only three real
 dependencies.
 
 ## 3. VM lifecycle, in order (`FirecrackerLauncher::launch`)
@@ -108,26 +148,30 @@ dependencies.
    different app on the same node hits the cache (§image_cache.rs's own
    sha256 content-addressing already gives this for free, no special
    case needed).
-2. `network::create_tap` - create the VM's tap device, bring it up,
+2. `vm_rootfs::prepare` - copy the cached rootfs to this VM's own
+   `<runtime_dir>/<vm_id>.rootfs.ext4` (§1d).
+3. `network::create_tap` - create the VM's tap device, bring it up,
    assign its host-side address (§4).
-3. `process::spawn_and_monitor` - spawn `firecracker --api-sock <path>
+4. `process::spawn_and_monitor` - spawn `firecracker --api-sock <path>
    --id <vm_id>`, with a dedicated thread watching for its exit however
    it happens (natural, crash, or a signal from `stop_vm`).
-4. `firecracker::Client::wait_until_ready` - poll for the API socket with
+5. `firecracker::Client::wait_until_ready` - poll for the API socket with
    backoff (5ms up to 200ms) rather than a fixed sleep, since Firecracker
    can die between "process launched" and "socket bound" - exactly the
    race the task brief calls out.
-5. Configure: `set_boot_source`, `set_drive` (root, read-write) *then*
+6. Configure: `set_boot_source`, `set_drive` (this VM's own rootfs copy,
+   read-write) *then*
    `set_drive` (erts, read-only) - registered second, deliberately: the
    kernel enumerates virtio-blk devices in Firecracker API registration
    order, and `image-pipeline/init/src/main.rs` depends on the erts
    drive landing at a fixed, predictable `/dev/vdb` rather than
    discovering it at runtime - `set_machine_config`,
    `set_network_interface`.
-6. `start_instance` (`InstanceStart`).
+7. `start_instance` (`InstanceStart`).
 
-Any failure at steps 1-6 unwinds what already succeeded (kills the
-process if it was spawned, deletes the tap device) before returning an
+Any failure at steps 1-7 unwinds what already succeeded (kills the
+process if it was spawned, deletes the tap device and the rootfs copy)
+before returning an
 error - `start_vm` never leaves a half-started VM registered. Verified
 for real, not just by inspection: see §5's checksum-mismatch and
 socket-never-ready runs.

@@ -130,6 +130,9 @@ impl ImageCache {
     ) -> Result<PathBuf, CacheError> {
         let dest = self.path_for(kind, expected_sha256);
         if dest.is_file() {
+            // Also covers images cached before they were stored
+            // read-only.
+            let _ = make_read_only(&dest);
             return Ok(dest);
         }
 
@@ -150,9 +153,19 @@ impl ImageCache {
         // this one.
         let tmp = dir.join(format!("{expected_sha256}.tmp-{}", std::process::id()));
         fs::write(&tmp, &bytes)?;
+        make_read_only(&tmp)?;
         fs::rename(&tmp, &dest)?;
         Ok(dest)
     }
+}
+
+/// Cached images are only ever read: a VM boots its own copy of the
+/// rootfs (see vm_rootfs.rs) and attaches the erts drive read-only.
+/// Read-only on disk too, so nothing can quietly change the bytes a
+/// sha256 names.
+fn make_read_only(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o444))
 }
 
 fn fetch(source: &str) -> Result<Vec<u8>, CacheError> {
@@ -244,6 +257,45 @@ mod tests {
 
         assert!(cache.is_cached(ImageKind::Kernel, &checksum));
         assert_eq!(fs::read(&cached_path).unwrap(), b"fake kernel bytes");
+    }
+
+    #[test]
+    fn cached_images_are_stored_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let source_dir = temp_dir("source");
+        let source_path = source_dir.join("rootfs.img");
+        fs::write(&source_path, b"image bytes").unwrap();
+        let checksum = sha256_hex(b"image bytes");
+
+        let cache = ImageCache::new(temp_dir("cache"));
+        let cached_path = cache
+            .ensure_cached(
+                ImageKind::Rootfs,
+                &format!("file://{}", source_path.display()),
+                &checksum,
+            )
+            .unwrap();
+
+        let mode = fs::metadata(&cached_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
+    }
+
+    #[test]
+    fn an_image_cached_writable_is_made_read_only_on_its_next_use() {
+        use std::os::unix::fs::PermissionsExt;
+        let cache = ImageCache::new(temp_dir("cache"));
+        let checksum = sha256_hex(b"older image");
+        let dest = cache.path_for(ImageKind::Rootfs, &checksum);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"older image").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+
+        cache
+            .ensure_cached(ImageKind::Rootfs, "file:///unused", &checksum)
+            .unwrap();
+
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o444);
     }
 
     #[test]
