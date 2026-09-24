@@ -533,7 +533,14 @@ new code wrote, and messages already sent to other nodes stay changed.
   the guest, the lock, and the start policy.
 - On a real Firecracker VM, `node-agent-bare-metal.yml` with
   `checks=rollback` applies every broken v2, and then the healthy one,
-  to one VM through node-agent's API.
+  to one VM through node-agent's API. First passing run (2026-09-24, run
+  35988669561):
+  - unhealthy, crash loop and hang were rolled back in 2-6 s with the
+    counter intact;
+  - the crash in `code_change` restarted the node in place on v1 in
+    under a second;
+  - the halted node came back on v1 after a VM restart;
+  - the healthy v2 was committed.
 
 ### Bugs this found
 
