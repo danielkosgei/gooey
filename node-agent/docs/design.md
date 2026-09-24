@@ -132,6 +132,14 @@ error - `start_vm` never leaves a half-started VM registered. Verified
 for real, not just by inspection: see §5's checksum-mismatch and
 socket-never-ready runs.
 
+**Restarting a VM id**: `start_vm` for an id whose VM has already
+`Stopped` or `Crashed` replaces that record - control-plane restarts a
+crashed instance under its own id (`deploy.restart_instance`). An id that
+is still starting, running or stopping is rejected (`409`). The exit
+handler runs the launcher's `cleanup` *before* it publishes the
+Stopped/Crashed status, so a restart can never race the previous VM's
+cleanup into deleting the new VM's tap device.
+
 ## 4. VM addressing
 
 Each node owns `172.16.<node_slot>.0/24` for its own VMs, `node_slot` a

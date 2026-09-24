@@ -44,6 +44,8 @@ import control_plane/build/artifact_storage.{type StorageConfig}
 import control_plane/build/shell
 import control_plane/build/tar_ffi
 import control_plane/deploy/node_agent_client.{type Client}
+import control_plane/deploy/rootfs_builder.{type Build}
+import control_plane/deploy/rootfs_image
 import control_plane/hotupgrade
 import control_plane/hotupgrade/module_diff
 import control_plane/persistence/hot_upgrade_attempts
@@ -100,6 +102,12 @@ pub type Deps {
     /// a cold redeploy needs app/region/resource context this module
     /// doesn't have - and the alert. Receives the instance and reason.
     on_needs_cold_redeploy: fn(instances.Instance, String) -> Nil,
+    /// Builds the rootfs image of the release being upgraded *to*, and
+    /// where node-agent fetches it from - the same two injectable pieces
+    /// as `deploy.Deps`'s `build_rootfs`/`rootfs_image_url`. See
+    /// `deploy_hot` for why a hot deploy needs an image at all.
+    build_rootfs: Build,
+    rootfs_image_url: fn(StorageConfig, String) -> String,
   )
 }
 
@@ -434,6 +442,9 @@ pub type HotDeployError {
   PackageUploadFailed(reason: String)
   NoRunningInstances
   PersistenceFailed(reason: String)
+  /// The upgraded release's rootfs image couldn't be built/recorded -
+  /// raised before any instance is touched.
+  RootfsImageFailed(rootfs_image.ImageError)
 }
 
 pub type InstanceOutcome {
@@ -445,7 +456,12 @@ pub type InstanceOutcome {
 }
 
 pub type HotDeployOutcome {
-  HotDeployOutcome(outcomes: List(InstanceOutcome))
+  HotDeployOutcome(
+    outcomes: List(InstanceOutcome),
+    /// Whether the placement's `desired_release_id` moved to the new
+    /// release - only once no running instance is left on the old one.
+    placement_advanced: Bool,
+  )
 }
 
 /// Runs one hot-upgrade deploy of `new_release_id` for `app_id` in
@@ -459,6 +475,19 @@ pub type HotDeployOutcome {
 /// if a later one in the same call fails - each instance's own
 /// `hot_upgrade_attempts` history is the source of truth for what
 /// actually happened, not this function's return value alone.
+///
+/// Two things keep a later restart or scale-up from undoing the upgrade
+/// (anything that boots an instance boots its release's rootfs image):
+///
+///   - Before any instance is touched, the new release's rootfs image is
+///     built and recorded (`rootfs_image`) - a hot-upgraded release was
+///     otherwise never built as an image at all. If that fails, nothing
+///     is upgraded.
+///   - Once no running instance is left on the old release, the
+///     placement's `desired_release_id` moves to the new one. Until then
+///     (some instances rolled back or failed) it stays put, and running
+///     `deploy_hot` again retries exactly the instances still on the old
+///     release.
 pub fn deploy_hot(
   deps: Deps,
   app_id: ApplicationId,
@@ -483,7 +512,50 @@ pub fn deploy_hot(
 
   case running {
     [] -> Error(NoRunningInstances)
-    _ -> deploy_hot_to(deps, release_app, old_release, new_release, running)
+    _ -> {
+      use outcomes <- result.try(deploy_hot_to(
+        deps,
+        release_app,
+        old_release,
+        new_release,
+        running,
+      ))
+      use placement_advanced <- result.try(advance_placement(
+        deps.db,
+        placement,
+        old_release.id,
+        new_release.id,
+      ))
+      Ok(HotDeployOutcome(outcomes, placement_advanced))
+    }
+  }
+}
+
+/// Moves the placement to `new_release_id` once none of its running
+/// instances is left on `old_release_id`.
+pub fn advance_placement(
+  db: pog.Connection,
+  placement: placements.Placement,
+  old_release_id: ReleaseId,
+  new_release_id: ReleaseId,
+) -> Result(Bool, HotDeployError) {
+  use still_old <- result.try(running_instances_on(
+    db,
+    placement.id,
+    old_release_id,
+  ))
+  case still_old {
+    [_, ..] -> Ok(False)
+    [] ->
+      placements.upsert(
+        db,
+        placement.app_id,
+        placement.region_id,
+        new_release_id,
+        placement.desired_replica_count,
+      )
+      |> result.map(fn(_) { True })
+      |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) })
   }
 }
 
@@ -493,7 +565,7 @@ fn deploy_hot_to(
   old_release: releases.Release,
   new_release: releases.Release,
   running: List(instances.Instance),
-) -> Result(HotDeployOutcome, HotDeployError) {
+) -> Result(List(InstanceOutcome), HotDeployError) {
   use old_dir <- result.try(fetch_and_extract(deps.storage, old_release))
   use new_dir <- result.try(fetch_and_extract(deps.storage, new_release))
   use Nil <- result.try(
@@ -521,6 +593,19 @@ fn deploy_hot_to(
       use old_vsn <- result.try(
         app_vsn(report, release_app, fn(r) { r.old_vsn }),
       )
+      use _image <- result.try(
+        rootfs_image.build_and_record(
+          deps.db,
+          rootfs_image.Builder(
+            deps.storage,
+            deps.build_rootfs,
+            deps.rootfs_image_url,
+          ),
+          new_release.id,
+          new_dir,
+        )
+        |> result.map_error(RootfsImageFailed),
+      )
       use package_ref <- result.try(build_and_upload_package(
         deps,
         report,
@@ -543,7 +628,7 @@ fn deploy_hot_to(
             package_ref,
           )
         })
-      Ok(HotDeployOutcome(outcomes))
+      Ok(outcomes)
     }
   }
 }

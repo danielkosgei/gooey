@@ -53,9 +53,11 @@ import control_plane/build/artifact_storage.{type StorageConfig}
 import control_plane/build/tar_ffi
 import control_plane/deploy/node_agent_client.{type Client}
 import control_plane/deploy/rootfs_builder.{type Build}
+import control_plane/deploy/rootfs_image.{type ImageRef}
 import control_plane/hot_upgrade
 import control_plane/persistence/ids.{
-  type ApplicationId, type NodeId, type RegionId, type ReleaseId,
+  type ApplicationId, type InstanceId, type NodeId, type RegionId,
+  type ReleaseId,
 }
 import control_plane/persistence/instances
 import control_plane/persistence/nodes
@@ -64,12 +66,10 @@ import control_plane/persistence/releases
 import control_plane/scheduling
 import control_plane/scheduling/placement
 import envoy
-import gleam/bit_array
-import gleam/crypto
 import gleam/dict
 import gleam/erlang/process.{type Subject}
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import pog
@@ -183,6 +183,10 @@ pub type DeployError {
   ProvisioningFailed(node_id: NodeId, reason: node_agent_client.ClientError)
   HealthCheckFailed(node_id: NodeId, vm_id: String)
   PersistenceFailed(reason: String)
+  InstanceNotFound(reason: String)
+  /// `restart_instance` only restarts an instance that is `Stopped` or
+  /// `Failed` - anything else is either still running or on its way out.
+  InstanceNotRestartable(status: instances.InstanceStatus)
 }
 
 pub type DeployOutcome {
@@ -268,7 +272,14 @@ fn deploy_after_placement(
     }
     Ok(Nil) -> Ok(Nil)
   })
-  let rootfs_result = build_and_upload_rootfs(deps, release_dir, release_id)
+  let rootfs_result =
+    rootfs_image.build_and_record(
+      deps.db,
+      image_builder(deps),
+      release_id,
+      release_dir,
+    )
+    |> result.map_error(image_error)
   let _ = simplifile.delete(release_dir)
   use rootfs_ref <- result.try(rootfs_result)
 
@@ -397,41 +408,16 @@ fn fetch_release_artifact(
   Ok(extract_dir)
 }
 
-type ImageRef {
-  ImageRef(source: String, sha256: String)
+fn image_builder(deps: Deps) -> rootfs_image.Builder {
+  rootfs_image.Builder(deps.storage, deps.build_rootfs, deps.rootfs_image_url)
 }
 
-fn build_and_upload_rootfs(
-  deps: Deps,
-  release_dir: String,
-  release_id: ReleaseId,
-) -> Result(ImageRef, DeployError) {
-  let rootfs_path = "/tmp/gooey-deploy-rootfs-" <> uuid.v4_string() <> ".ext4"
-  use Nil <- result.try(
-    deps.build_rootfs(release_dir, rootfs_path)
-    |> result.map_error(RootfsBuildFailed),
-  )
-  use bytes <- result.try(
-    simplifile.read_bits(rootfs_path)
-    |> result.map_error(fn(err) {
-      RootfsUploadFailed(simplifile.describe_error(err))
-    }),
-  )
-  let sha256 = sha256_hex(bytes)
-  let key =
-    "images/rootfs/"
-    <> ids.release_id_to_string(release_id)
-    <> "-"
-    <> string.slice(sha256, 0, 16)
-    <> ".ext4"
-  use Nil <- result.try(
-    artifact_storage.upload(deps.storage, local_path: rootfs_path, key:)
-    |> result.map_error(fn(err) {
-      RootfsUploadFailed(storage_error_reason(err))
-    }),
-  )
-  let _ = simplifile.delete(rootfs_path)
-  Ok(ImageRef(source: deps.rootfs_image_url(deps.storage, key), sha256:))
+fn image_error(error: rootfs_image.ImageError) -> DeployError {
+  case error {
+    rootfs_image.BuildFailed(reason) -> RootfsBuildFailed(reason)
+    rootfs_image.UploadFailed(reason) -> RootfsUploadFailed(reason)
+    rootfs_image.RecordFailed(reason) -> PersistenceFailed(reason)
+  }
 }
 
 /// **Assumption flagged rather than guessed**: this constructs a
@@ -541,18 +527,7 @@ fn provision_one(
 
   let client = deps.node_agent_client(node)
   let vm_id = ids.instance_id_to_string(instance.id)
-  let vm_config =
-    node_agent_client.VmConfig(
-      vm_id:,
-      kernel_source: deps.platform_images.kernel_source,
-      kernel_sha256: deps.platform_images.kernel_sha256,
-      rootfs_source: rootfs_ref.source,
-      rootfs_sha256: rootfs_ref.sha256,
-      erts_source: deps.platform_images.erts_source,
-      erts_sha256: deps.platform_images.erts_sha256,
-      vcpu_count: millicores_to_vcpus(resources.cpu_millicores),
-      mem_size_mib: resources.memory_mb,
-    )
+  let vm_config = vm_config(deps, vm_id, rootfs_ref, resources)
 
   case node_agent_client.start_vm(client, vm_config) {
     Error(err) -> {
@@ -583,6 +558,134 @@ fn provision_one(
           Error(HealthCheckFailed(chosen.node_id, vm_id))
         }
       }
+  }
+}
+
+fn vm_config(
+  deps: Deps,
+  vm_id: String,
+  rootfs_ref: ImageRef,
+  resources: placement.ResourceRequirements,
+) -> node_agent_client.VmConfig {
+  node_agent_client.VmConfig(
+    vm_id:,
+    kernel_source: deps.platform_images.kernel_source,
+    kernel_sha256: deps.platform_images.kernel_sha256,
+    rootfs_source: rootfs_ref.source,
+    rootfs_sha256: rootfs_ref.sha256,
+    erts_source: deps.platform_images.erts_source,
+    erts_sha256: deps.platform_images.erts_sha256,
+    vcpu_count: millicores_to_vcpus(resources.cpu_millicores),
+    mem_size_mib: resources.memory_mb,
+  )
+}
+
+pub type RestartOutcome {
+  RestartOutcome(instance: instances.Instance, rootfs: ImageRef)
+}
+
+/// Boots a `Stopped` or `Failed` instance again, in place: same node,
+/// same VM id, on the release the instance is on *now* - after a hot
+/// upgrade that is the upgraded release (`hot_upgrade.deploy_hot` moves
+/// `Instance.release_id` only once an upgrade is permanent), never the
+/// one the instance was first deployed with. Boots that release's
+/// recorded image (`rootfs_image`), building and recording it first if
+/// none exists yet.
+///
+/// `resources` is passed in because `Instance` rows don't record what
+/// they were started with (see `sync_scheduler_capacity`'s own note).
+/// Doesn't touch scheduler reservations: the instance already holds its
+/// slot on its node. Deciding *when* to restart (a crash-recovery
+/// policy) is the caller's job.
+pub fn restart_instance(
+  deps: Deps,
+  instance_id: InstanceId,
+  resources: placement.ResourceRequirements,
+) -> Result(RestartOutcome, DeployError) {
+  use instance <- result.try(
+    instances.get_by_id(deps.db, instance_id)
+    |> result.map_error(fn(err) { InstanceNotFound(string.inspect(err)) }),
+  )
+  use Nil <- result.try(case instance.status {
+    instances.Stopped | instances.Failed -> Ok(Nil)
+    other -> Error(InstanceNotRestartable(other))
+  })
+  use rootfs <- result.try(release_rootfs(deps, instance.release_id))
+  use node <- result.try(
+    nodes.get_by_id(deps.db, instance.node_id)
+    |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) }),
+  )
+  use _ <- result.try(
+    instances.update_status(deps.db, instance.id, instances.Starting)
+    |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) }),
+  )
+
+  let client = deps.node_agent_client(node)
+  let vm_id = ids.instance_id_to_string(instance.id)
+  case
+    node_agent_client.start_vm(
+      client,
+      vm_config(deps, vm_id, rootfs, resources),
+    )
+  {
+    Error(err) -> {
+      let _ = instances.update_status(deps.db, instance.id, instances.Failed)
+      Error(ProvisioningFailed(instance.node_id, err))
+    }
+    Ok(_status) ->
+      case
+        wait_for_healthy(
+          client,
+          vm_id,
+          deps.health_check_max_attempts,
+          deps.health_check_initial_delay_ms,
+        )
+      {
+        Ok(Nil) ->
+          instances.update_status(deps.db, instance.id, instances.Running)
+          |> result.map(RestartOutcome(_, rootfs))
+          |> result.map_error(fn(err) { PersistenceFailed(string.inspect(err)) })
+        Error(Nil) -> {
+          let _ = node_agent_client.stop_vm(client, vm_id, force: True)
+          let _ =
+            instances.update_status(deps.db, instance.id, instances.Failed)
+          Error(HealthCheckFailed(instance.node_id, vm_id))
+        }
+      }
+  }
+}
+
+/// The recorded image for `release_id`, or - for a release deployed
+/// before images were recorded - one built from its artifact now.
+fn release_rootfs(
+  deps: Deps,
+  release_id: ReleaseId,
+) -> Result(ImageRef, DeployError) {
+  case rootfs_image.recorded(deps.db, release_id) {
+    Error(err) -> Error(image_error(err))
+    Ok(Some(image)) -> Ok(image)
+    Ok(None) -> {
+      use release <- result.try(fetch_built_release(deps.db, release_id))
+      use release_dir <- result.try(fetch_release_artifact(
+        deps.storage,
+        release,
+      ))
+      let built = {
+        use Nil <- result.try(
+          hot_upgrade.stage_guest_agent(release_dir, deps.guest_agent_source)
+          |> result.map_error(StageGuestAgentFailed),
+        )
+        rootfs_image.build_and_record(
+          deps.db,
+          image_builder(deps),
+          release_id,
+          release_dir,
+        )
+        |> result.map_error(image_error)
+      }
+      let _ = simplifile.delete(release_dir)
+      built
+    }
   }
 }
 
@@ -716,10 +819,4 @@ fn storage_error_reason(error: artifact_storage.StorageError) -> String {
       "mc exited " <> string.inspect(code) <> ": " <> output
     artifact_storage.StorageTimedOut -> "storage operation timed out"
   }
-}
-
-fn sha256_hex(bytes: BitArray) -> String {
-  crypto.hash(crypto.Sha256, bytes)
-  |> bit_array.base16_encode
-  |> string.lowercase
 }

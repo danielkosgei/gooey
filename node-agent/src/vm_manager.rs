@@ -64,7 +64,7 @@ pub enum VmError {
 impl fmt::Display for VmError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VmError::AlreadyExists(id) => write!(f, "a VM with id {id} is already registered"),
+            VmError::AlreadyExists(id) => write!(f, "a VM with id {id} is still starting, running or stopping"),
             VmError::NotFound(id) => write!(f, "no VM with id {id}"),
             VmError::Launch(reason) => write!(f, "failed to launch: {reason}"),
             VmError::Io(reason) => write!(f, "I/O error: {reason}"),
@@ -159,11 +159,15 @@ impl VmManager {
                             ))
                         };
 
+                        // Cleanup first: once the status reads Stopped/Crashed
+                        // the id may be restarted (see `start_vm`), and a
+                        // cleanup running after that would tear down the new
+                        // VM's tap device and rootfs.
+                        launcher_for_thread.cleanup(&id);
                         if let Some(record) = vms_for_thread.lock().unwrap().get_mut(&id) {
                             record.status = new_status;
                             record.handle = None;
                         }
-                        launcher_for_thread.cleanup(&id);
                     }
                 }
             }
@@ -176,10 +180,17 @@ impl VmManager {
         }
     }
 
+    /// Starting an id whose VM has already stopped or crashed replaces
+    /// that record - a restart, e.g. control-plane booting a crashed
+    /// instance again under the same id. An id that is still starting,
+    /// running or stopping is rejected.
     pub fn start_vm(&self, config: VmConfig) -> Result<(), VmError> {
         {
             let mut vms = self.vms.lock().unwrap();
-            if vms.contains_key(&config.vm_id) {
+            let in_use = vms.get(&config.vm_id).is_some_and(|r| {
+                !matches!(r.status, VmStatus::Stopped | VmStatus::Crashed(_))
+            });
+            if in_use {
                 return Err(VmError::AlreadyExists(config.vm_id));
             }
             vms.insert(
@@ -551,6 +562,37 @@ pub mod test_support {
         }
     }
 
+    /// Exits at once (`false`) and takes a while to clean up, so a test
+    /// can tell whether an exit becomes visible before cleanup is done.
+    #[derive(Default)]
+    pub struct SlowCleanupLauncher {
+        pub cleaned_up: std::sync::atomic::AtomicBool,
+    }
+
+    impl Launcher for SlowCleanupLauncher {
+        fn launch(
+            &self,
+            config: &VmConfig,
+            on_exit: Sender<ProcessEvent>,
+        ) -> Result<ProcessHandle, String> {
+            process::spawn_and_monitor(
+                "false",
+                &[],
+                config.vm_id.clone(),
+                Stdio::null(),
+                Stdio::null(),
+                on_exit,
+            )
+            .map_err(|e| e.to_string())
+        }
+
+        fn cleanup(&self, _vm_id: &str) {
+            thread::sleep(Duration::from_millis(200));
+            self.cleaned_up
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub struct FailingLauncher;
 
     impl Launcher for FailingLauncher {
@@ -679,6 +721,51 @@ mod tests {
             status,
             VmStatus::Crashed("init: release exited status=exit code=1".to_string())
         );
+    }
+
+    #[test]
+    fn a_crashed_vm_can_be_started_again_under_the_same_id() {
+        let launcher = FakeLauncher {
+            binary: "false".to_string(),
+            args: vec![],
+            guest_ip: None,
+        };
+        let manager = VmManager::new(Arc::new(launcher));
+        manager.start_vm(config("vm-restart")).unwrap();
+        wait_until(
+            || manager.status("vm-restart"),
+            |s| matches!(s, VmStatus::Crashed(_)),
+        );
+
+        manager.start_vm(config("vm-restart")).unwrap();
+        assert_eq!(manager.status("vm-restart"), Some(VmStatus::Running));
+    }
+
+    #[test]
+    fn a_stopped_vm_can_be_started_again_under_the_same_id() {
+        let manager = VmManager::new(Arc::new(FakeLauncher::default()));
+        manager.start_vm(config("vm-stop-start")).unwrap();
+        manager.stop_vm("vm-stop-start", false).unwrap();
+        wait_until(
+            || manager.status("vm-stop-start"),
+            |s| *s == VmStatus::Stopped,
+        );
+
+        manager.start_vm(config("vm-stop-start")).unwrap();
+        assert_eq!(manager.status("vm-stop-start"), Some(VmStatus::Running));
+    }
+
+    #[test]
+    fn cleanup_has_finished_by_the_time_an_exit_is_visible() {
+        let launcher = Arc::new(SlowCleanupLauncher::default());
+        let manager = VmManager::new(launcher.clone());
+        manager.start_vm(config("vm-slow-cleanup")).unwrap();
+
+        wait_until(
+            || manager.status("vm-slow-cleanup"),
+            |s| matches!(s, VmStatus::Crashed(_)),
+        );
+        assert!(launcher.cleaned_up.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

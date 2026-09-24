@@ -142,9 +142,32 @@ column on `Instance` or full per-node metrics collection (explicitly a
 separate, possibly-not-yet-built task) - flagged rather than silently
 accepted.
 
+## Recorded images and restarting an instance
+
+The rootfs image a deploy builds is recorded against its release
+(`release_images`, via `deploy/rootfs_image.gleam`). A cold deploy still
+builds its release's image on every deploy and records it; a hot deploy
+(`hot_upgrade.deploy_hot`) builds and records the image of the release it
+upgrades *to*, before touching any instance.
+
+`deploy.restart_instance(deps, instance_id, resources)` boots a `Stopped`
+or `Failed` instance again in place - same node, same VM id - on the
+release the instance is on *now*, from that release's recorded image
+(built once from the release's artifact if it has none yet). Together
+with `deploy_hot` moving `Instance.release_id` only on a permanent upgrade
+and advancing `Placement.desired_release_id` once every running instance
+is upgraded, this is what stops a restart from undoing a hot upgrade: a
+VM's root disk is ephemeral (node-agent boots a fresh copy of the image),
+so the upgraded code has to come from the upgraded release's own image.
+
+Not built: deciding *when* to restart (a crash-recovery policy) - nothing
+calls `restart_instance` automatically yet - and recording the resources
+an instance was started with (`restart_instance` takes them as an
+argument for the same reason as the capacity limitation above).
+
 ## The rootfs image URL: a real, flagged infra assumption
 
-`build_and_upload_rootfs` uploads the per-release rootfs to the same Garage
+`rootfs_image.build_and_record` uploads the per-release rootfs to the same Garage
 bucket `build/artifact_storage.gleam` already uses, then constructs the URL
 node-agent fetches it from as a path-style URL against that same endpoint
 (`Deps.rootfs_image_url`, defaulting to `default_rootfs_image_url`). This

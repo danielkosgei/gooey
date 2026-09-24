@@ -259,7 +259,7 @@ fn start_vm(body: &[u8], manager: &VmManager) -> (u16, Vec<u8>) {
                 status: status_str(&VmStatus::Running),
             },
         ),
-        Err(VmError::AlreadyExists(_)) => error(409, "a VM with this id is already registered"),
+        Err(VmError::AlreadyExists(_)) => error(409, "a VM with this id is still starting, running or stopping"),
         Err(e) => error(500, &e.to_string()),
     }
 }
