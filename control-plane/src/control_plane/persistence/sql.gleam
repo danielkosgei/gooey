@@ -354,6 +354,68 @@ returning id, instance_id, from_release_id, to_release_id, status, detail, creat
   |> pog.execute(db)
 }
 
+/// A row you get from running the `create_hot_upgrade_event` query
+/// defined in `./src/control_plane/persistence/sql/create_hot_upgrade_event.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateHotUpgradeEventRow {
+  CreateHotUpgradeEventRow(
+    id: Uuid,
+    attempt_id: Uuid,
+    seq: Int,
+    phase: String,
+    detail: String,
+    created_at: Timestamp,
+  )
+}
+
+/// Appends one step to an attempt's event log. `seq` is chosen by the
+/// caller (1, 2, 3 ... in the order the guest agent reported them).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_hot_upgrade_event(
+  db: pog.Connection,
+  arg_1: Uuid,
+  arg_2: Int,
+  arg_3: String,
+  arg_4: String,
+) -> Result(pog.Returned(CreateHotUpgradeEventRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use attempt_id <- decode.field(1, uuid_decoder())
+    use seq <- decode.field(2, decode.int)
+    use phase <- decode.field(3, decode.string)
+    use detail <- decode.field(4, decode.string)
+    use created_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(CreateHotUpgradeEventRow(
+      id:,
+      attempt_id:,
+      seq:,
+      phase:,
+      detail:,
+      created_at:,
+    ))
+  }
+
+  "-- Appends one step to an attempt's event log. `seq` is chosen by the
+-- caller (1, 2, 3 ... in the order the guest agent reported them).
+insert into hot_upgrade_events (attempt_id, seq, phase, detail)
+values ($1, $2, $3, $4)
+returning id, attempt_id, seq, phase, detail, created_at;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.parameter(pog.int(arg_2))
+  |> pog.parameter(pog.text(arg_3))
+  |> pog.parameter(pog.text(arg_4))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `create_instance` query
 /// defined in `./src/control_plane/persistence/sql/create_instance.sql`.
 ///
@@ -1350,6 +1412,61 @@ order by created_at desc;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_hot_upgrade_events_for_attempt` query
+/// defined in `./src/control_plane/persistence/sql/list_hot_upgrade_events_for_attempt.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListHotUpgradeEventsForAttemptRow {
+  ListHotUpgradeEventsForAttemptRow(
+    id: Uuid,
+    attempt_id: Uuid,
+    seq: Int,
+    phase: String,
+    detail: String,
+    created_at: Timestamp,
+  )
+}
+
+/// One attempt's full event log, in the order the steps happened.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_hot_upgrade_events_for_attempt(
+  db: pog.Connection,
+  attempt_id: Uuid,
+) -> Result(pog.Returned(ListHotUpgradeEventsForAttemptRow), pog.QueryError) {
+  let decoder = {
+    use id <- decode.field(0, uuid_decoder())
+    use attempt_id <- decode.field(1, uuid_decoder())
+    use seq <- decode.field(2, decode.int)
+    use phase <- decode.field(3, decode.string)
+    use detail <- decode.field(4, decode.string)
+    use created_at <- decode.field(5, pog.timestamp_decoder())
+    decode.success(ListHotUpgradeEventsForAttemptRow(
+      id:,
+      attempt_id:,
+      seq:,
+      phase:,
+      detail:,
+      created_at:,
+    ))
+  }
+
+  "-- One attempt's full event log, in the order the steps happened.
+select id, attempt_id, seq, phase, detail, created_at
+from hot_upgrade_events
+where attempt_id = $1
+order by seq asc;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(uuid.to_string(attempt_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_instances_for_placement` query
 /// defined in `./src/control_plane/persistence/sql/list_instances_for_placement.sql`.
 ///
@@ -2200,6 +2317,7 @@ returning id, app_id, region_id, desired_release_id, desired_replica_count, crea
 /// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
 ///
 pub type HotUpgradeStatus {
+  RolledBack
   Errored
   Permanent
   Installed
@@ -2209,16 +2327,18 @@ pub type HotUpgradeStatus {
 fn hot_upgrade_status_decoder() -> decode.Decoder(HotUpgradeStatus) {
   use hot_upgrade_status <- decode.then(decode.string)
   case hot_upgrade_status {
+    "rolled_back" -> decode.success(RolledBack)
     "errored" -> decode.success(Errored)
     "permanent" -> decode.success(Permanent)
     "installed" -> decode.success(Installed)
     "queued" -> decode.success(Queued)
-    _ -> decode.failure(Errored, "HotUpgradeStatus")
+    _ -> decode.failure(RolledBack, "HotUpgradeStatus")
   }
 }
 
 fn hot_upgrade_status_encoder(hot_upgrade_status) -> pog.Value {
   case hot_upgrade_status {
+    RolledBack -> "rolled_back"
     Errored -> "errored"
     Permanent -> "permanent"
     Installed -> "installed"
