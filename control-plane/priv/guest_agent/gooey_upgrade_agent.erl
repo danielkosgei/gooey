@@ -218,7 +218,7 @@ exclusively(TargetVsn, Fun) ->
         true ->
             record_outcome(TargetVsn, in_progress),
             Result = try Fun() catch Class:Reason:Stack -> {failed, {Class, Reason, Stack}} end,
-            record_outcome(TargetVsn, outcome_of(Result)),
+            catch_all(fun() -> record_outcome(TargetVsn, outcome_of(Result)) end),
             Result
     catch
         error:badarg -> {failed, busy}
@@ -454,16 +454,21 @@ node_restarting() ->
         _ -> false
     end.
 
-%% init is already taking the node down: this process can be killed at
-%% any moment, so the outcome is recorded and the final line sent *now*,
-%% not on the way back up the call stack (on a 1-vCPU VM the kill won
-%% that race - node-agent saw the connection drop instead of the reply).
-%% The reason is kept short for the same reason; the full one is in the
-%% event just sent.
+%% init is already taking the node down: the final line goes out *now*,
+%% not on the way back up the call stack, and before anything that needs
+%% kernel services init may already have stopped - on a 1-vCPU VM, writing
+%% the outcome file first failed (the file server was going down with the
+%% node) and the verdict never left. The socket still works. The reason is
+%% kept short; the full one is in the event just sent. Recording the
+%% outcome is best effort: STATUS after the restart reports an unfinished
+%% attempt as `in_progress`, which the control plane reads the same way.
 reply_before_restart(Conn, TargetVsn, Result) ->
-    record_outcome(TargetVsn, outcome_of(Result)),
     send_reply(Conn, Result),
+    catch_all(fun() -> record_outcome(TargetVsn, outcome_of(Result)) end),
     {already_replied, Result}.
+
+catch_all(Fun) ->
+    try Fun() catch _:_ -> ok end.
 
 install_opts(Cfg) ->
     [{update_paths, true},

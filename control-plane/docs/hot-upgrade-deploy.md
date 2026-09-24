@@ -545,7 +545,8 @@ new code wrote, and messages already sent to other nodes stay changed.
 - **A node that restarts in place can beat its own reply:** on the
   1-vCPU VM, OTP's restart after a crash in `code_change` killed the
   agent before it sent its verdict. Two fixes:
-  - The agent now replies the moment it sees the restart.
+  - The agent now replies the moment it sees the restart, before
+    touching the file system (the file server goes down with the node).
   - A lost connection is checked against the guest's `STATUS` before any
     restart. Restarting here would have hit a VM that was still running
     and raised a false `rollback_failed` alert.
