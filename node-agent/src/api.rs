@@ -90,10 +90,13 @@ struct HotUpgradeApiRequest {
     package_sha256: String,
 }
 
-/// `status` is `"permanent"` or `"failed"` - matching
+/// `status` is `"permanent"`, `"rolled_back"` (the health gate failed and
+/// the previous release was restored) or `"failed"` - matching
 /// `deploy/node_agent_client.gleam`'s own `decode_hot_upgrade_result`,
-/// which reads any non-`"permanent"` status as a failure with `detail`
-/// as the reason. A well-formed refusal (the guest agent said no, or
+/// with `detail` the reason and `events` the guest agent's own phase-by-
+/// phase log (pre-flight, suspend, install, health window, rollback ...;
+/// empty when the failure happened before the guest was even reached).
+/// A well-formed refusal (the guest agent said no, or
 /// this agent couldn't even reach/fetch what it needed to try) is
 /// still a `200` - the HTTP request itself succeeded; what failed is
 /// the *upgrade*, exactly the same "well-formed body describes the
@@ -102,6 +105,7 @@ struct HotUpgradeApiRequest {
 struct HotUpgradeApiResponse {
     status: String,
     detail: String,
+    events: Vec<String>,
 }
 
 fn hot_upgrade_vm(
@@ -132,6 +136,7 @@ fn hot_upgrade_vm(
                 &HotUpgradeApiResponse {
                     status: "failed".to_string(),
                     detail: format!("package fetch failed: {e}"),
+                    events: Vec::new(),
                 },
             );
         }
@@ -144,6 +149,7 @@ fn hot_upgrade_vm(
                 &HotUpgradeApiResponse {
                     status: "failed".to_string(),
                     detail: format!("could not read cached package: {e}"),
+                    events: Vec::new(),
                 },
             );
         }
@@ -157,18 +163,27 @@ fn hot_upgrade_vm(
     };
 
     match hotupgrade::send_upgrade(&guest_ip, GUEST_AGENT_PORT, &upgrade_request, HOT_UPGRADE_TIMEOUT) {
-        Ok(()) => json(
-            200,
-            &HotUpgradeApiResponse {
-                status: "permanent".to_string(),
-                detail: String::new(),
-            },
-        ),
+        Ok(report) => {
+            let (status, detail) = match report.outcome {
+                hotupgrade::Outcome::Permanent => ("permanent", String::new()),
+                hotupgrade::Outcome::RolledBack(reasons) => ("rolled_back", reasons),
+                hotupgrade::Outcome::Failed(reason) => ("failed", reason),
+            };
+            json(
+                200,
+                &HotUpgradeApiResponse {
+                    status: status.to_string(),
+                    detail,
+                    events: report.events,
+                },
+            )
+        }
         Err(e) => json(
             200,
             &HotUpgradeApiResponse {
                 status: "failed".to_string(),
                 detail: e.to_string(),
+                events: Vec::new(),
             },
         ),
     }
@@ -476,7 +491,7 @@ mod tests {
                     Err(_) => break,
                 }
             }
-            conn.write_all(b"OK 1.0.1\n").unwrap();
+            conn.write_all(b"EVENT installed ms=6\nOK 1.0.1\n").unwrap();
             received
         });
 
@@ -518,6 +533,7 @@ mod tests {
         assert_eq!(response.status, 200);
         let response_json: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(response_json["status"], "permanent");
+        assert_eq!(response_json["events"][0], "installed ms=6");
 
         let received = guest.join().unwrap();
         let received_str = String::from_utf8_lossy(&received);

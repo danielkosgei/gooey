@@ -9,6 +9,8 @@
     module_md5/1,
     module_exports/1,
     module_behaviours/1,
+    module_native/1,
+    local_loops/1,
     function_sources/1,
     write_appup/5,
     write_rel_file/5,
@@ -151,13 +153,18 @@ write_appup(Path, NewVsn, OldVsn, UpInstrs, DownInstrs) ->
     write_terms_file(Path, Term).
 
 to_instruction(<<"load_module">>, Mod) ->
-    {load_module, binary_to_atom(Mod, utf8)};
+    %% soft_purge before AND after: a hard purge kills any process still
+    %% running the second-oldest version of the module - the classic cause of
+    %% dropped connections. release_handler checks soft_purge pre-purges
+    %% before it changes anything (release_handler_1:check_old_processes/2),
+    %% so an upgrade that would kill a process is refused cleanly.
+    {load_module, binary_to_atom(Mod, utf8), soft_purge, soft_purge, []};
 to_instruction(<<"add_module">>, Mod) ->
     {add_module, binary_to_atom(Mod, utf8)};
 to_instruction(<<"delete_module">>, Mod) ->
     {delete_module, binary_to_atom(Mod, utf8)};
 to_instruction(<<"update_advanced">>, Mod) ->
-    {update, binary_to_atom(Mod, utf8), {advanced, []}}.
+    {update, binary_to_atom(Mod, utf8), {advanced, []}, soft_purge, soft_purge, []}.
 
 %% Builds `{release, {Name, Vsn}, {erts, ErtsVsn}, [{App, AppVsn}, ...]}`
 %% (the standard `.rel` shape `systools` reads) from plain strings -
@@ -220,3 +227,79 @@ otp_app_version(AppName) ->
         {ok, Vsn} -> {ok, unicode:characters_to_binary(Vsn)};
         undefined -> {error, nil}
     end.
+
+%% {ok, boolean()} - does this module contain native code that can't be
+%% hot-upgraded safely (NIFs and port drivers hold C-level state and code
+%% pointers a BEAM code swap knows nothing about)? True for an `-on_load`
+%% attribute (how a NIF library gets loaded) or a call to
+%% `erlang:load_nif/2` / `erl_ddll:load*` anywhere in the module. The
+%% call check needs abstract code (gleam always embeds it); a module
+%% compiled without it is judged on `-on_load` alone.
+module_native(BeamPath) ->
+    Path = unicode:characters_to_list(BeamPath),
+    case beam_lib:chunks(Path, [attributes, abstract_code]) of
+        {ok, {_Mod, Chunks}} ->
+            Attrs = proplists:get_value(attributes, Chunks, []),
+            OnLoadAttr = proplists:is_defined(on_load, Attrs),
+            %% The compiler doesn't keep `-on_load` in the `attributes`
+            %% chunk, only in the abstract code.
+            InCode = case proplists:get_value(abstract_code, Chunks) of
+                {raw_abstract_v1, Forms} ->
+                    contains(Forms, fun native_call/1) orelse
+                        contains(Forms, fun on_load_attr/1);
+                _ -> false
+            end,
+            {ok, OnLoadAttr orelse InCode};
+        {error, beam_lib, Reason} ->
+            {error, unicode:characters_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+native_call({call, _, {remote, _, {atom, _, erlang}, {atom, _, load_nif}}, _}) -> true;
+native_call({call, _, {remote, _, {atom, _, erl_ddll}, {atom, _, F}}, _})
+  when F =:= load; F =:= load_driver; F =:= try_load -> true;
+native_call(_) -> false.
+
+on_load_attr({attribute, _, on_load, _}) -> true;
+on_load_attr(_) -> false.
+
+%% {ok, [<<"name/arity">>]} - functions that loop by calling themselves
+%% *locally* (`loop(State) -> receive ... -> loop(New) end`) rather than
+%% through their module (`?MODULE:loop(New)`). A local call never
+%% switches to newly loaded code, so such a process keeps running the
+%% old version until it exits - and is what a *second* upgrade's purge
+%% then kills (the "old-old code" hazard). Heuristic: a function with a
+%% `receive` in its body and a local call to itself (same name and
+%% arity). OTP behaviours don't loop this way in user code, so this only
+%% fires on hand-written process loops.
+local_loops(BeamPath) ->
+    case beam_lib:chunks(unicode:characters_to_list(BeamPath), [abstract_code]) of
+        {ok, {_Mod, [{abstract_code, {raw_abstract_v1, Forms}}]}} ->
+            Loops = [
+                <<(atom_to_binary(Name, utf8))/binary, "/", (integer_to_binary(Arity))/binary>>
+             || {function, _Anno, Name, Arity, Clauses} <- Forms,
+                contains(Clauses, fun is_receive/1),
+                contains(Clauses, fun(T) -> is_local_call(T, Name, Arity) end)
+            ],
+            {ok, Loops};
+        {ok, {_Mod, [{abstract_code, no_abstract_code}]}} ->
+            {ok, []};
+        {error, beam_lib, Reason} ->
+            {error, unicode:characters_to_binary(io_lib:format("~p", [Reason]))}
+    end.
+
+is_receive({'receive', _, _}) -> true;
+is_receive({'receive', _, _, _, _}) -> true;
+is_receive(_) -> false.
+
+is_local_call({call, _, {atom, _, Name}, Args}, Name, Arity) -> length(Args) =:= Arity;
+is_local_call(_, _, _) -> false.
+
+%% Does any node in the (abstract-code) term satisfy `Pred`? A plain
+%% structural walk - abstract forms are nested tuples and lists.
+contains(Term, Pred) ->
+    Pred(Term) orelse
+        case Term of
+            T when is_tuple(T) -> lists:any(fun(E) -> contains(E, Pred) end, tuple_to_list(T));
+            [H | T] -> contains(H, Pred) orelse contains(T, Pred);
+            _ -> false
+        end.

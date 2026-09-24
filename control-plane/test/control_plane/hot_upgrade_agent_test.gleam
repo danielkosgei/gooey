@@ -94,6 +94,10 @@ pub fn a_hot_upgrade_leaves_an_untouched_process_running_with_pid_and_state_inta
 
   let assert Ok(Nil) = simplifile.create_directory_all(guest_agent_ebin)
   compile_source_file(guest_agent_ebin, guest_agent_source_path)
+  compile_source_file(
+    guest_agent_ebin,
+    "priv/guest_agent/gooey_upgrade_gate.erl",
+  )
 
   let assert Ok(report) =
     hotupgrade.diff_releases(
@@ -111,6 +115,11 @@ pub fn a_hot_upgrade_leaves_an_untouched_process_running_with_pid_and_state_inta
       work_dir,
       "counterapp",
       "1.0.1",
+      hot_upgrade.GateConfig(
+        ..hot_upgrade.default_gate_config(),
+        window_ms: 300,
+        poll_ms: 50,
+      ),
       tar_path,
     )
   let assert Ok(package_bytes) = simplifile.read_bits(tar_path)
@@ -178,9 +187,19 @@ pub fn a_hot_upgrade_leaves_an_untouched_process_running_with_pid_and_state_inta
 /// `install_release` (the actual hot-swap) already succeeded by the
 /// time that specific failure can even occur, so every assertion after
 /// this point still holds; anything else is a real failure.
+/// The reply is now a stream of `EVENT ...` lines ending in the final
+/// `OK`/`ROLLEDBACK`/`FAILED` line, so only the last line is the outcome.
 fn is_acceptable_reply(reply: String) -> Bool {
-  string.starts_with(reply, "OK ")
-  || string.contains(reply, "service_update_failed")
+  let final_line =
+    reply
+    |> string.split(
+      "
+",
+    )
+    |> list.last
+    |> result.unwrap("")
+  string.starts_with(final_line, "OK ")
+  || string.contains(final_line, "service_update_failed")
 }
 
 fn wait_for_harness_ready(attempts_left: Int) -> Nil {

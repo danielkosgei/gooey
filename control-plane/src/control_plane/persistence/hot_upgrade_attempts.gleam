@@ -26,6 +26,9 @@ pub type AttemptStatus {
   Installed
   Permanent
   Failed
+  /// Installed, failed the post-upgrade health gate, and the previous
+  /// release was restored: the node is healthy on the old release.
+  RolledBack
 }
 
 pub type Attempt {
@@ -110,6 +113,7 @@ fn to_sql_status(status: AttemptStatus) -> sql.HotUpgradeStatus {
     Installed -> sql.Installed
     Permanent -> sql.Permanent
     Failed -> sql.Errored
+    RolledBack -> sql.RolledBack
   }
 }
 
@@ -119,6 +123,7 @@ fn from_sql_status(status: sql.HotUpgradeStatus) -> AttemptStatus {
     sql.Installed -> Installed
     sql.Permanent -> Permanent
     sql.Errored -> Failed
+    sql.RolledBack -> RolledBack
   }
 }
 

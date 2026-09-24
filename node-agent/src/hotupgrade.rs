@@ -24,13 +24,18 @@
 //! ```text
 //! -> HOTUPGRADE <release_name> <current_vsn> <new_vsn> <package_len>\n
 //! -> <package_len bytes: a gzip tar>
-//! <- OK <new_vsn>\n            (or)
-//! <- FAILED <reason>\n
+//! <- EVENT <phase> <detail>\n   (zero or more, as the upgrade progresses)
+//! <- OK <new_vsn>\n             (health gate passed, made permanent) or
+//! <- ROLLEDBACK <reasons>\n     (health gate failed, previous release restored) or
+//! <- FAILED <reason>\n          (refused, or needs a cold redeploy)
 //! ```
 //!
-//! One request, one reply, connection closed - matching `http.rs`'s
-//! own "no keep-alive" simplicity, and `gooey_upgrade_agent.erl`'s own
-//! one-shot accept-loop-per-connection shape.
+//! One request, one event stream ending in a final line, connection
+//! closed - matching `http.rs`'s own "no keep-alive" simplicity, and
+//! `gooey_upgrade_agent.erl`'s own one-shot accept-loop-per-connection
+//! shape. The events are how the control plane records *what happened*
+//! (pre-flight, suspend, install, health window, rollback, with
+//! timings), not just how it ended.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -40,14 +45,10 @@ use std::time::Duration;
 #[derive(Debug)]
 pub enum UpgradeError {
     Io(io::Error),
-    /// The guest agent's own `FAILED <reason>` reply - a real,
-    /// specific refusal (e.g. `install_release` failed, or
-    /// `release_handler` itself rejected the request), not a transport
-    /// problem.
-    Rejected(String),
-    /// The guest replied with something that isn't `OK ...` or
-    /// `FAILED ...` at all - a protocol mismatch, not a `release_handler`
-    /// outcome.
+    /// The guest replied with something that isn't a stream of
+    /// `EVENT ...` lines ending in `OK`/`ROLLEDBACK`/`FAILED` at all - a
+    /// protocol mismatch (or a connection closed before the final
+    /// line), not a `release_handler` outcome.
     MalformedReply(String),
 }
 
@@ -55,7 +56,6 @@ impl fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             UpgradeError::Io(e) => write!(f, "I/O error talking to guest agent: {e}"),
-            UpgradeError::Rejected(reason) => write!(f, "guest agent rejected upgrade: {reason}"),
             UpgradeError::MalformedReply(line) => {
                 write!(f, "guest agent sent an unrecognised reply: {line}")
             }
@@ -76,19 +76,48 @@ pub struct UpgradeRequest<'a> {
     pub package: &'a [u8],
 }
 
+/// How an upgrade attempt ended, per the guest agent's final line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// `OK <vsn>` - installed, health gate passed, made permanent.
+    Permanent,
+    /// `ROLLEDBACK <reasons>` - installed, but the health gate failed
+    /// and the previous release was restored (the node is healthy and
+    /// running the old release again).
+    RolledBack(String),
+    /// `FAILED <reason>` - refused before changing anything (pre-flight
+    /// abort, soft-purge refusal), or something went wrong that needs a
+    /// cold redeploy (`needs_cold_redeploy` appears in the reason).
+    Failed(String),
+}
+
+/// Every `EVENT <phase> <detail>` line the guest sent as the upgrade
+/// progressed (pre-flight, suspend, install, health window, rollback ...,
+/// each with its own timing), plus the final outcome. Forwarded whole to
+/// the control plane, which stores each event.
+#[derive(Debug)]
+pub struct UpgradeReport {
+    pub events: Vec<String>,
+    pub outcome: Outcome,
+}
+
 /// Connects to `guest_ip:port` (the guest's own agent - see this
 /// module's own doc comment on why node-agent, not control-plane, is
 /// the one making this connection), sends the header line and package
 /// bytes back to back in one write (TCP has no message boundaries of
 /// its own; the guest agent's own `{packet, line}` framing on its side
 /// is what actually delimits the header from the raw bytes that
-/// follow), and blocks for the guest's single reply line.
+/// follow), then reads lines until the guest's final `OK`/`ROLLEDBACK`/
+/// `FAILED` line. `timeout` is per read, not per upgrade: the guest
+/// emits an event at every phase, so a healthy upgrade never sits
+/// silent for longer than one phase (the health window included, which
+/// the guest bounds itself).
 pub fn send_upgrade(
     guest_ip: &str,
     port: u16,
     request: &UpgradeRequest,
     timeout: Duration,
-) -> Result<(), UpgradeError> {
+) -> Result<UpgradeReport, UpgradeError> {
     let mut stream = TcpStream::connect((guest_ip, port))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -103,8 +132,15 @@ pub fn send_upgrade(
     stream.write_all(header.as_bytes())?;
     stream.write_all(request.package)?;
 
-    let line = read_line(&mut stream)?;
-    parse_reply(&line)
+    let mut events = Vec::new();
+    loop {
+        let line = read_line(&mut stream)?;
+        if let Some(event) = line.strip_prefix("EVENT ") {
+            events.push(event.to_string());
+            continue;
+        }
+        return parse_final(events, &line);
+    }
 }
 
 fn read_line(stream: &mut TcpStream) -> io::Result<String> {
@@ -125,14 +161,17 @@ fn read_line(stream: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
-fn parse_reply(line: &str) -> Result<(), UpgradeError> {
-    if let Some(_vsn) = line.strip_prefix("OK ") {
-        return Ok(());
-    }
-    if let Some(reason) = line.strip_prefix("FAILED ") {
-        return Err(UpgradeError::Rejected(reason.to_string()));
-    }
-    Err(UpgradeError::MalformedReply(line.to_string()))
+fn parse_final(events: Vec<String>, line: &str) -> Result<UpgradeReport, UpgradeError> {
+    let outcome = if line.starts_with("OK ") {
+        Outcome::Permanent
+    } else if let Some(reasons) = line.strip_prefix("ROLLEDBACK ") {
+        Outcome::RolledBack(reasons.to_string())
+    } else if let Some(reason) = line.strip_prefix("FAILED ") {
+        Outcome::Failed(reason.to_string())
+    } else {
+        return Err(UpgradeError::MalformedReply(line.to_string()));
+    };
+    Ok(UpgradeReport { events, outcome })
 }
 
 #[cfg(test)]
@@ -210,7 +249,9 @@ mod tests {
             package: b"fake-tar-bytes",
         };
         let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5));
-        assert!(result.is_ok());
+        let report = result.unwrap();
+        assert_eq!(report.outcome, Outcome::Permanent);
+        assert!(report.events.is_empty());
 
         let sent = handle.join().unwrap();
         let sent_str = String::from_utf8_lossy(&sent);
@@ -230,10 +271,41 @@ mod tests {
             package: b"x",
         };
         let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5));
-        match result {
-            Err(UpgradeError::Rejected(reason)) => assert_eq!(reason, "install_release_failed"),
-            other => panic!("expected Rejected, got {other:?}"),
-        }
+        let report = result.unwrap();
+        assert_eq!(
+            report.outcome,
+            Outcome::Failed("install_release_failed".to_string())
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn events_are_collected_in_order_up_to_the_final_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, handle) = respond(
+            listener,
+            "EVENT started from=1.0.0 to=1.0.1\nEVENT installed ms=6\nEVENT health_failed [{abnormal_exits,5}]\nROLLEDBACK [{abnormal_exits,5}]\n",
+        );
+
+        let request = UpgradeRequest {
+            release_name: "myapp",
+            current_vsn: "1.0.0",
+            new_vsn: "1.0.1".to_string(),
+            package: b"x",
+        };
+        let report = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            report.events,
+            vec![
+                "started from=1.0.0 to=1.0.1",
+                "installed ms=6",
+                "health_failed [{abnormal_exits,5}]"
+            ]
+        );
+        assert_eq!(
+            report.outcome,
+            Outcome::RolledBack("[{abnormal_exits,5}]".to_string())
+        );
         handle.join().unwrap();
     }
 
@@ -252,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_reply_is_reported_distinctly_from_a_rejection() {
+    fn a_malformed_reply_is_a_protocol_error_not_an_upgrade_outcome() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (port, handle) = respond(listener, "nonsense\n");
 

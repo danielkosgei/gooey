@@ -77,7 +77,14 @@ pub fn package_upgrade_produces_a_tar_the_guest_agent_can_extract_test() {
 
   let tar_path = root <> "/package.tar.gz"
   let assert Ok(Nil) =
-    hot_upgrade.package_upgrade(report, work_dir, "pkgapp", "1.0.1", tar_path)
+    hot_upgrade.package_upgrade(
+      report,
+      work_dir,
+      "pkgapp",
+      "1.0.1",
+      hot_upgrade.default_gate_config(),
+      tar_path,
+    )
 
   let extract_dir = root <> "/extracted"
   let assert Ok(Nil) = simplifile.create_directory_all(extract_dir)

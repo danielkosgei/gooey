@@ -59,3 +59,16 @@ pub fn module_behaviours(beam_path: String) -> Result(List(String), String)
 pub fn function_sources(
   beam_path: String,
 ) -> Result(List(#(#(String, Int), String)), String)
+
+/// Does the module contain native code (a NIF or port driver - an
+/// `-on_load` attribute, or a call to `erlang:load_nif/2` /
+/// `erl_ddll:load*`) that a BEAM code swap can't safely upgrade?
+@external(erlang, "control_plane_hotupgrade_beam_ffi", "module_native")
+pub fn module_native(beam_path: String) -> Result(Bool, String)
+
+/// `"name/arity"` for each function that loops by calling itself
+/// *locally* around a `receive` rather than through its module - such
+/// a process never switches to newly loaded code. Best effort: `[]`
+/// for a module compiled without abstract code.
+@external(erlang, "control_plane_hotupgrade_beam_ffi", "local_loops")
+pub fn local_loops(beam_path: String) -> Result(List(String), String)

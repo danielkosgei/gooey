@@ -164,6 +164,18 @@ pub type HotUpgradeResult {
   /// `FAILED <reason>` line, passed through opaque exactly like
   /// `VmStatus.Crashed`'s own reason).
   UpgradeFailed(reason: String)
+  /// The new release installed but failed its post-upgrade health gate,
+  /// and the guest agent restored the previous release. The node is
+  /// healthy and still on the old release; `reason` lists which health
+  /// checks failed.
+  RolledBack(reason: String)
+}
+
+/// What node-agent relayed back: the outcome plus every step the guest
+/// agent reported (`"<phase> <detail>"` lines, in order) - stored per
+/// attempt so operators can see why an upgrade ended the way it did.
+pub type HotUpgradeReply {
+  HotUpgradeReply(result: HotUpgradeResult, events: List(String))
 }
 
 /// `POST /vms/:id/hot-upgrade` - relays a hot-upgrade package to the
@@ -180,7 +192,7 @@ pub fn hot_upgrade(
   client: Client,
   vm_id: String,
   request: HotUpgradeRequest,
-) -> Result(HotUpgradeResult, ClientError) {
+) -> Result(HotUpgradeReply, ClientError) {
   use response <- result.try(send(
     client,
     http.Post,
@@ -206,15 +218,23 @@ fn encode_hot_upgrade_request(request: HotUpgradeRequest) -> Json {
 
 fn decode_hot_upgrade_result(
   body: String,
-) -> Result(HotUpgradeResult, ClientError) {
+) -> Result(HotUpgradeReply, ClientError) {
   let decoder = {
     use status <- decode.field("status", decode.string)
     use detail <- decode.field("detail", decode.string)
-    decode.success(#(status, detail))
+    use events <- decode.optional_field(
+      "events",
+      [],
+      decode.list(decode.string),
+    )
+    decode.success(#(status, detail, events))
   }
   case json.parse(body, decoder) {
-    Ok(#("permanent", _)) -> Ok(Permanent)
-    Ok(#(_, detail)) -> Ok(UpgradeFailed(detail))
+    Ok(#("permanent", _, events)) -> Ok(HotUpgradeReply(Permanent, events))
+    Ok(#("rolled_back", detail, events)) ->
+      Ok(HotUpgradeReply(RolledBack(detail), events))
+    Ok(#(_, detail, events)) ->
+      Ok(HotUpgradeReply(UpgradeFailed(detail), events))
     Error(err) -> Error(DecodeFailed(string.inspect(err)))
   }
 }

@@ -22,10 +22,14 @@
 %%   HOTUPGRADE <name> <current_vsn> <new_vsn> <package_len>\n
 %%   <package_len bytes: a gzip tar - start.{rel,boot,script}, relup, apps/<app>-<vsn>/ebin/*>
 %%
-%% and replies with exactly one line:
+%% and replies with zero or more progress lines, one per step of the
+%% connection-draining gate (see `gooey_upgrade_gate`), then exactly one
+%% final line:
 %%
-%%   OK <new_vsn>\n
-%%   FAILED <reason, with any newlines flattened to spaces>\n
+%%   EVENT <phase> <detail>\n       (repeated)
+%%   OK <new_vsn>\n                 made permanent
+%%   ROLLEDBACK <reasons>\n         health gate failed, old release restored
+%%   FAILED <reason>\n              refused or failed; newlines flattened
 %%
 %% This node was never booted via `-boot` (entrypoint.sh just does
 %% `erl -pa ... -eval ... -noshell` - see build-rootfs.sh), so
@@ -88,9 +92,15 @@
 -module(gooey_upgrade_agent).
 -export([start/0, port/0]).
 
--define(PORT, 4499).
+-define(DEFAULT_PORT, 4499).
 
-port() -> ?PORT.
+%% node-agent always dials the fixed default; the env override exists so
+%% several test guests can run side by side without colliding on a port.
+port() ->
+    case os:getenv("GOOEY_UPGRADE_AGENT_PORT") of
+        false -> ?DEFAULT_PORT;
+        P -> list_to_integer(P)
+    end.
 
 %% Idempotent-ish: safe to call once at boot. Returns `{ok, Pid}` of the
 %% accept-loop process (unsupervised - a crash here just means no
@@ -105,7 +115,7 @@ start() ->
     {ok, Pid}.
 
 listen() ->
-    case gen_tcp:listen(?PORT, [binary, {packet, line}, {active, false}, {reuseaddr, true}]) of
+    case gen_tcp:listen(port(), [binary, {packet, line}, {active, false}, {reuseaddr, true}]) of
         {ok, Socket} -> accept_loop(Socket);
         {error, Reason} ->
             error_logger:error_msg("gooey_upgrade_agent: listen failed: ~p~n", [Reason])
@@ -129,7 +139,7 @@ handle(Conn) ->
                     case gen_tcp:recv(Conn, PackageLen) of
                         {ok, PackageBytes} ->
                             try
-                                do_upgrade(Name, CurrentVsn, NewVsn, PackageBytes)
+                                do_upgrade(Conn, Name, CurrentVsn, NewVsn, PackageBytes)
                             catch
                                 Class:Reason:Stack ->
                                     {failed, {Class, Reason, Stack}}
@@ -162,13 +172,32 @@ parse_header(Line) ->
         _ -> {error, malformed_header}
     end.
 
-do_upgrade(Name, CurrentVsn, NewVsn, PackageBytes) ->
+do_upgrade(Conn, Name, CurrentVsn, NewVsn, PackageBytes) ->
+    T0 = now_ms(),
     WorkDir = filename:join([root_dir(), "versions", NewVsn]),
     ok = filelib:ensure_dir(filename:join(WorkDir, "x")),
     TarPath = filename:join(WorkDir, "package.tar.gz"),
     ok = file:write_file(TarPath, PackageBytes),
     ok = erl_tar:extract(TarPath, [{cwd, WorkDir}, compressed]),
 
+    Cfg = gooey_upgrade_gate:read_config(filename:join(WorkDir, "gate.config")),
+    Mods = gooey_upgrade_gate:relup_modules(filename:join(WorkDir, "relup"), CurrentVsn),
+    emit(Conn, "started", "from=~s to=~s modules=~w", [CurrentVsn, NewVsn, Mods]),
+
+    %% Step 3 of the connection-draining design: refuse to start if the
+    %% upgrade would strand or kill a live connection - before a single
+    %% thing about the running system has changed.
+    T1 = now_ms(),
+    case gooey_upgrade_gate:preflight(Cfg, Mods) of
+        {abort, AbortReason} ->
+            emit(Conn, "preflight_aborted", "~p", [AbortReason]),
+            {failed, {preflight_aborted, AbortReason}};
+        {ok, Pre} ->
+            emit(Conn, "preflight_ok", "connections=~p ms=~p", [maps:get(count, Pre), now_ms() - T1]),
+            install_step(Conn, Cfg, Pre, Mods, Name, CurrentVsn, NewVsn, WorkDir, T0)
+    end.
+
+install_step(Conn, Cfg, Pre, Mods, Name, CurrentVsn, NewVsn, WorkDir, T0) ->
     ReleasesDir = filename:join(root_dir(), "releases"),
     ok = ensure_release_handler_ready(Name, CurrentVsn, ReleasesDir),
 
@@ -179,6 +208,11 @@ do_upgrade(Name, CurrentVsn, NewVsn, PackageBytes) ->
     NewReleaseDir = filename:join(ReleasesDir, NewVsn),
     ok = filelib:ensure_dir(filename:join(NewReleaseDir, "x")),
     {ok, _} = file:copy(filename:join(WorkDir, "relup"), filename:join(NewReleaseDir, "relup")),
+
+    NewRelFile = filename:join(WorkDir, "start.rel"),
+    NewAppDirs = app_dirs_from_package(WorkDir),
+    ok = pin_node_versions(NewRelFile, NewAppDirs),
+    ok = make_boot(NewRelFile, NewAppDirs),
     %% `install_release/2` also wants a boot script at the fixed name
     %% `start.boot` in the new version's own release directory -
     %% `hot_upgrade.gleam`'s own packaging already names the `.rel`/
@@ -186,24 +220,192 @@ do_upgrade(Name, CurrentVsn, NewVsn, PackageBytes) ->
     %% reason (see that module's own `package_upgrade/5`).
     {ok, _} = file:copy(filename:join(WorkDir, "start.boot"), filename:join(NewReleaseDir, "start.boot")),
 
-    NewRelFile = filename:join(WorkDir, "start.rel"),
-    NewAppDirs = app_dirs_from_package(WorkDir),
-
     case release_handler:set_unpacked(NewRelFile, NewAppDirs) of
-        {ok, _Vsn} -> install_and_permanent(NewVsn);
+        {ok, _Vsn} ->
+            CcMods = gooey_upgrade_gate:code_change_mods(filename:join(WorkDir, "relup"), CurrentVsn),
+            install_and_gate(Conn, Cfg, Pre, Mods, CurrentVsn, NewVsn, T0, CcMods);
         {error, SetUnpackedReason} -> {failed, {set_unpacked_failed, SetUnpackedReason}}
     end.
 
-install_and_permanent(NewVsn) ->
-    case release_handler:install_release(NewVsn, [{update_paths, true}]) of
-        {ok, _OtherVsn, _Desc} ->
-            case release_handler:make_permanent(NewVsn) of
-                ok -> {ok, NewVsn};
-                {error, PermReason} -> {failed, {make_permanent_failed, PermReason}}
-            end;
-        {error, InstallReason} ->
-            {failed, {install_release_failed, InstallReason}}
+%% The safety-net sequence: install the new release but do **not** make
+%% it permanent - if the node dies in this window a restart brings it
+%% back on the old permanent release - watch health for the configured
+%% window, and only then `make_permanent/1`; on any failed check, roll
+%% back with `install_release(CurrentVsn)` (which loads the old code
+%% again via the appup *down* instructions) and move connection state
+%% back through each module's `code_change({down, _}, ...)`.
+%%
+%% Migrating connection processes: `release_handler` only reaches
+%% processes under a started OTP application's supervision tree (see
+%% `gooey_upgrade_gate`'s own doc comment) - so this suspends, migrates
+%% and resumes the app's connection processes itself, around the
+%% install, with the same `sys` calls.
+install_and_gate(Conn, Cfg, Pre0, Mods, CurrentVsn, NewVsn, T0, CcMods) ->
+    ST = maps:get(suspend_timeout_ms, Cfg),
+    %% Re-read the connection list right before suspending - a connection
+    %% accepted since the pre-flight would otherwise be left out.
+    Pids = gooey_upgrade_gate:connection_pids(Cfg),
+    Pre = Pre0#{connections := Pids, count := length(Pids)},
+    Managed = gooey_upgrade_gate:unmanaged(Pids),
+    emit(Conn, "connections", "total=~p migrated_by_agent=~p", [length(Pids), length(Managed)]),
+    T1 = now_ms(),
+    case gooey_upgrade_gate:suspend(Managed, ST) of
+        {error, Stuck} ->
+            emit(Conn, "suspend_failed", "stuck=~p", [length(Stuck)]),
+            {failed, {suspend_failed, length(Stuck)}};
+        {ok, _} ->
+            emit(Conn, "suspended", "connections=~p ms=~p", [length(Managed), now_ms() - T1]),
+            guarded_install(Conn, Cfg, Pre, Mods, CurrentVsn, NewVsn, T0, CcMods, Managed, T1)
     end.
+
+guarded_install(Conn, Cfg, Pre, Mods, CurrentVsn, NewVsn, T0, CcMods, Managed, TSuspended) ->
+    OldVsns = [{M, gooey_upgrade_gate:module_vsn(M)} || {M, _} <- CcMods],
+    %% Monitors go up *before* the install so a connection process that
+    %% dies during the migration itself counts too.
+    W = gooey_upgrade_gate:begin_window(Cfg, Pre, Mods),
+    try
+        T2 = now_ms(),
+        case release_handler:install_release(NewVsn, install_opts(Cfg)) of
+            {ok, _OtherVsn, _Desc} ->
+                emit(Conn, "installed", "ms=~p", [now_ms() - T2]),
+                after_install(Conn, Cfg, W, Pre, CurrentVsn, NewVsn, T0, CcMods, Managed, OldVsns, TSuspended);
+            {error, {'EXIT', _} = Reason} ->
+                %% Failed *after* the point of no return - the node's code
+                %% is in an unknown, partially-migrated state.
+                gooey_upgrade_gate:resume(Managed),
+                emit(Conn, "install_failed_after_point_of_no_return", "~p", [Reason]),
+                {failed, {needs_cold_redeploy, {install_release_failed, Reason}}};
+            {error, Reason} ->
+                %% Failed cleanly before the point of no return (e.g.
+                %% `{old_processes, Mod}` from a soft purge) - nothing changed.
+                gooey_upgrade_gate:resume(Managed),
+                emit(Conn, "install_refused", "~p", [Reason]),
+                {failed, {install_release_failed, Reason}}
+        end
+    catch Class:Err:Stack ->
+        gooey_upgrade_gate:resume(Managed),
+        erlang:raise(Class, Err, Stack)
+    after
+        gooey_upgrade_gate:end_window(W)
+    end.
+
+after_install(Conn, Cfg, W, Pre, CurrentVsn, NewVsn, T0, CcMods, Managed, OldVsns, TSuspended) ->
+    case gooey_upgrade_gate:migrate(Managed, CcMods, OldVsns, maps:get(code_change_timeout_ms, Cfg)) of
+        {ok, Migrated} ->
+            gooey_upgrade_gate:resume(Managed),
+            emit(Conn, "migrated", "connections=~p suspended_ms=~p", [length(Migrated), now_ms() - TSuspended]),
+            gate_window(Conn, Cfg, W, Pre, CurrentVsn, NewVsn, T0, CcMods, Managed, Migrated);
+        {failed, Failures, Migrated} ->
+            %% A state conversion crashed. Those processes are still
+            %% suspended holding old-shaped state under new code: roll
+            %% back before anything resumes them.
+            emit(Conn, "code_change_failed", "failed=~p sample=~p",
+                 [length(Failures), lists:sublist([R || {_, R} <- Failures], 3)]),
+            rollback(Conn, Cfg, Pre, CurrentVsn, NewVsn, [{code_change_failed, length(Failures)}],
+                     T0, CcMods, Managed, Migrated, true)
+    end.
+
+install_opts(Cfg) ->
+    [{update_paths, true},
+     {suspend_timeout, maps:get(suspend_timeout_ms, Cfg)},
+     {code_change_timeout, maps:get(code_change_timeout_ms, Cfg)}].
+
+gate_window(Conn, Cfg, W, Pre, CurrentVsn, NewVsn, T0, CcMods, Managed, Migrated) ->
+    T3 = now_ms(),
+    case gooey_upgrade_gate:run_window(W, maps:get(window_ms, Cfg)) of
+        {healthy, Report} ->
+            emit(Conn, "health_passed", "ms=~p ~p", [now_ms() - T3, Report]),
+            make_permanent(Conn, NewVsn, T0);
+        {unhealthy, Reasons, Report} ->
+            emit(Conn, "health_failed", "~p report=~p", [Reasons, Report]),
+            rollback(Conn, Cfg, Pre, CurrentVsn, NewVsn, Reasons, T0, CcMods, Managed, Migrated, false)
+    end.
+
+make_permanent(Conn, NewVsn, T0) ->
+    case release_handler:make_permanent(NewVsn) of
+        ok ->
+            emit(Conn, "permanent", "total_ms=~p", [now_ms() - T0]),
+            {ok, NewVsn};
+        {error, {service_update_failed, _} = Warning} ->
+            %% Only reachable on native Windows (`release_handler`'s
+            %% `do_make_permanent` runs this branch only for
+            %% `{win32, nt}` - see docs/hot-upgrade-deploy.md); the health
+            %% gate has already passed and the new code is live.
+            emit(Conn, "permanent_windows_service_warning", "~p", [Warning]),
+            {ok, NewVsn};
+        {error, PermReason} ->
+            {failed, {make_permanent_failed, PermReason}}
+    end.
+
+%% Roll back: `install_release(CurrentVsn)` runs the appup down
+%% instructions (loading the old code back); connection processes the
+%% agent migrated are then migrated *back* with `{down, Vsn}`. If the
+%% rollback itself fails or leaves the node unhealthy, report
+%% `needs_cold_redeploy` - the control plane's last-resort fallback (the
+%% cold deploy flow).
+rollback(Conn, Cfg, Pre, CurrentVsn, NewVsn, Reasons, T0, CcMods, Managed, Migrated, AlreadySuspended) ->
+    emit(Conn, "rollback_started", "releases=~p", [release_handler:which_releases()]),
+    T4 = now_ms(),
+    Alive = [P || P <- Managed, is_process_alive(P)],
+    case AlreadySuspended of
+        true -> ok;
+        false ->
+            Got = gooey_upgrade_gate:suspend_best_effort(Alive, maps:get(suspend_timeout_ms, Cfg)),
+            emit(Conn, "rollback_suspended", "connections=~p of ~p", [length(Got), length(Alive)])
+    end,
+    %% The code about to be replaced (the *new* release's) names the
+    %% version `code_change({down, Vsn}, ...)` is told it is leaving.
+    DownVsns = [{M, {down, gooey_upgrade_gate:module_vsn(M)}} || {M, _} <- CcMods],
+    Result = release_handler:install_release(CurrentVsn, install_opts(Cfg)),
+    case Result of
+        {ok, _, _} ->
+            ToDown = [P || P <- Migrated, is_process_alive(P)],
+            Down = gooey_upgrade_gate:migrate(ToDown, CcMods, DownVsns, maps:get(code_change_timeout_ms, Cfg)),
+            gooey_upgrade_gate:resume(Alive),
+            case Down of
+                {ok, _} ->
+                    emit(Conn, "rollback_installed", "ms=~p migrated_back=~p", [now_ms() - T4, length(ToDown)]),
+                    verify_rollback(Conn, Cfg, Pre, Reasons, T0);
+                {failed, Failures, _} ->
+                    emit(Conn, "rollback_code_change_failed", "~p", [lists:sublist(Failures, 3)]),
+                    {failed, {needs_cold_redeploy, {rollback_code_change_failed, length(Failures), Reasons}}}
+            end;
+        {error, RbReason} ->
+            gooey_upgrade_gate:resume(Alive),
+            emit(Conn, "rollback_failed", "~p new=~s", [RbReason, NewVsn]),
+            {failed, {needs_cold_redeploy, {rollback_failed, RbReason, Reasons}}}
+    end.
+
+%% After a rollback: a short second health window over whichever
+%% connections survived, so a rollback that "succeeded" into a still-
+%% broken node is reported as such rather than as a clean rollback.
+verify_rollback(Conn, Cfg, Pre, Reasons, T0) ->
+    Alive = [P || P <- maps:get(connections, Pre), is_process_alive(P)],
+    W = gooey_upgrade_gate:begin_window(Cfg, #{connections => Alive, count => length(Alive)}, []),
+    try
+        Window = maps:get(rollback_check_ms, Cfg, 1000),
+        case gooey_upgrade_gate:run_window(W, Window) of
+            {healthy, Report} ->
+                emit(Conn, "rolled_back", "survivors=~p total_ms=~p ~p", [length(Alive), now_ms() - T0, Report]),
+                {rolled_back, Reasons};
+            {unhealthy, RbReasons, _} ->
+                emit(Conn, "rollback_unhealthy", "~p", [RbReasons]),
+                {failed, {needs_cold_redeploy, {rollback_unhealthy, RbReasons, Reasons}}}
+        end
+    after
+        gooey_upgrade_gate:end_window(W)
+    end.
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+%% One `EVENT <phase> <detail>` line per step, sent as it happens (the
+%% caller - node-agent - reads until the final `OK`/`ROLLEDBACK`/`FAILED`
+%% line and forwards them all to the control plane, which stores each as
+%% a deploy event). Timings ride along in the detail text.
+emit(Conn, Phase, Fmt, Args) ->
+    Detail = lists:flatten(io_lib:format(Fmt, Args)),
+    Flat = re:replace(Detail, "[\r\n]+", " ", [global, {return, list}]),
+    gen_tcp:send(Conn, ["EVENT ", Phase, " ", Flat, "\n"]).
 
 %% Bootstraps `release_handler`'s own bookkeeping for the release this
 %% node is *already* running, using the live node's actual application
@@ -326,6 +528,46 @@ app_real_dir(App) ->
         Dir -> Dir
     end.
 
+%% The package's `.rel` is generated on the control-plane host, so the
+%% apps it doesn't ship (erts, kernel, stdlib, sasl) carry *that* host's
+%% OTP versions - found on the first run against the VM image's own
+%% runtime, where RELEASES then listed kernel/sasl versions that don't
+%% exist on the node. Pins them to what this node actually runs, so
+%% RELEASES describes the node rather than the build host.
+pin_node_versions(RelFile, PackageApps) ->
+    {ok, [{release, NameVsn, {erts, _}, Apps}]} = file:consult(RelFile),
+    Shipped = [App || {App, _Vsn, _Dir} <- PackageApps],
+    Pinned = [pin_app(App, Shipped) || App <- Apps],
+    Term = {release, NameVsn, {erts, erlang:system_info(version)}, Pinned},
+    file:write_file(RelFile, io_lib:format("~p.~n", [Term])).
+
+%% `install_release/2` loads every app spec in the new release's
+%% `start.boot` into the application controller - so the host-built boot
+%% would also replace kernel/stdlib/sasl's *specs* (vsn, env defaults)
+%% with the build host's: after one upgrade, `application:get_key(kernel,
+%% vsn)` on the VM reported the host's kernel version. Regenerated here
+%% from the pinned `.rel` with `systools` (part of sasl, so present on
+%% every node that can hot-upgrade at all).
+make_boot(RelFile, PackageApps) ->
+    Paths = [filename:join([Dir, atom_to_list(App) ++ "-" ++ Vsn, "ebin"]) || {App, Vsn, Dir} <- PackageApps],
+    case systools:make_script(filename:rootname(RelFile), [{path, Paths}, {outdir, filename:dirname(RelFile)}, silent]) of
+        {ok, _Module, _Warnings} -> ok;
+        ok -> ok;
+        {error, Module, Error} -> throw({make_boot_failed, Module:format_error(Error)});
+        error -> throw(make_boot_failed)
+    end.
+
+pin_app(App, Shipped) ->
+    Name = element(1, App),
+    case lists:member(Name, Shipped) of
+        true -> App;
+        false ->
+            case application:get_key(Name, vsn) of
+                {ok, Vsn} -> setelement(2, App, Vsn);
+                undefined -> App
+            end
+    end.
+
 %% The package this module receives lays every app out at
 %% `apps/<app>-<vsn>/ebin/*` (see `hot_upgrade.gleam`'s own
 %% `package_upgrade/2`/`stage_app`) - the exact convention
@@ -359,6 +601,10 @@ root_dir() ->
 
 send_reply(Conn, {ok, Vsn}) ->
     gen_tcp:send(Conn, ["OK ", Vsn, "\n"]);
+send_reply(Conn, {rolled_back, Reasons}) ->
+    Formatted = lists:flatten(io_lib:format("~p", [Reasons])),
+    Safe = re:replace(Formatted, "[\r\n]+", " ", [global, {return, list}]),
+    gen_tcp:send(Conn, ["ROLLEDBACK ", Safe, "\n"]);
 send_reply(Conn, {failed, Reason}) ->
     Formatted = lists:flatten(io_lib:format("~p", [Reason])),
     Safe = re:replace(Formatted, "[\r\n]+", " ", [global, {return, list}]),
