@@ -16,6 +16,7 @@ use crate::firecracker;
 use crate::image_cache::{ImageCache, ImageKind};
 use crate::network;
 use crate::process::{self, ProcessEvent, ProcessHandle};
+use crate::vm_rootfs;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -307,7 +308,7 @@ impl Launcher for FirecrackerLauncher {
                 &config.kernel_sha256,
             )
             .map_err(|e| format!("kernel image: {e}"))?;
-        let rootfs_path = self
+        let cached_rootfs_path = self
             .image_cache
             .ensure_cached(
                 ImageKind::Rootfs,
@@ -320,9 +321,20 @@ impl Launcher for FirecrackerLauncher {
             .ensure_cached(ImageKind::Erts, &config.erts_source, &config.erts_sha256)
             .map_err(|e| format!("erts image: {e}"))?;
 
+        // The VM boots its own writable copy, never the cached image -
+        // see vm_rootfs.rs.
+        let rootfs_path = vm_rootfs::path_for(&self.runtime_dir, &config.vm_id);
+        vm_rootfs::prepare(&cached_rootfs_path, &rootfs_path)
+            .map_err(|e| format!("rootfs copy {}: {e}", rootfs_path.display()))?;
+
         let tap_name = tap_name_for(&config.vm_id);
         let addresses = network::tap_addresses(&self.node_id, &config.vm_id);
-        network::create_tap(&tap_name, &addresses.host_cidr).map_err(|e| e.to_string())?;
+        if let Err(e) = network::create_tap(&tap_name, &addresses.host_cidr) {
+            // Not `cleanup`: the tap may exist because it belongs to
+            // someone else, so only undo the copy made above.
+            let _ = vm_rootfs::remove(&rootfs_path);
+            return Err(e.to_string());
+        }
 
         let socket_path = firecracker::default_socket_path(&self.runtime_dir, &config.vm_id);
         let _ = std::fs::remove_file(&socket_path);
@@ -347,7 +359,7 @@ impl Launcher for FirecrackerLauncher {
         {
             Ok(f) => f,
             Err(e) => {
-                let _ = network::delete_tap(&tap_name);
+                self.cleanup(&config.vm_id);
                 return Err(format!(
                     "failed to open console log {}: {e}",
                     console_log_path.display()
@@ -357,7 +369,7 @@ impl Launcher for FirecrackerLauncher {
         let stderr_log = match stdout_log.try_clone() {
             Ok(f) => f,
             Err(e) => {
-                let _ = network::delete_tap(&tap_name);
+                self.cleanup(&config.vm_id);
                 return Err(format!("failed to duplicate console log handle: {e}"));
             }
         };
@@ -372,7 +384,7 @@ impl Launcher for FirecrackerLauncher {
         ) {
             Ok(handle) => handle,
             Err(e) => {
-                let _ = network::delete_tap(&tap_name);
+                self.cleanup(&config.vm_id);
                 return Err(format!("failed to spawn firecracker: {e}"));
             }
         };
@@ -387,16 +399,19 @@ impl Launcher for FirecrackerLauncher {
             &erts_path,
         ) {
             let _ = handle.kill();
-            let _ = network::delete_tap(&tap_name);
+            self.cleanup(&config.vm_id);
             return Err(e.to_string());
         }
 
         Ok(handle)
     }
 
+    /// Idempotent - also called for launch attempts that failed partway,
+    /// so every step tolerates its resource not existing.
     fn cleanup(&self, vm_id: &str) {
         let _ = network::delete_tap(&tap_name_for(vm_id));
         let _ = std::fs::remove_file(firecracker::default_socket_path(&self.runtime_dir, vm_id));
+        let _ = vm_rootfs::remove(&vm_rootfs::path_for(&self.runtime_dir, vm_id));
     }
 
     fn release_crash_reason(&self, vm_id: &str) -> Option<String> {
@@ -425,6 +440,8 @@ impl FirecrackerLauncher {
         let client = firecracker::Client::new(socket_path);
         client.wait_until_ready(self.api_ready_timeout)?;
         client.set_boot_source(&kernel_path.display().to_string(), &boot_args(addresses))?;
+        // Read-write, but this VM's own copy (see vm_rootfs.rs), never
+        // the shared cached image.
         client.set_drive("rootfs", &rootfs_path.display().to_string(), true, false)?;
         // Registered *after* the root drive, deliberately: the kernel
         // enumerates virtio-blk devices in the order Firecracker's API

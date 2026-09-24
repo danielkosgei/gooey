@@ -11,6 +11,7 @@ mod image_cache;
 mod network;
 mod process;
 mod vm_manager;
+mod vm_rootfs;
 
 use config::Config;
 use image_cache::ImageCache;
