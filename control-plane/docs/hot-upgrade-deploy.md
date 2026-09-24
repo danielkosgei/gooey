@@ -306,20 +306,76 @@ what isn't" precedent as `node-agent/docs/design.md` §5c and
   hot-swap - has already fully succeeded by the time it can even occur)
   rather than masking it with a broader catch-all.
 
+## Connection-draining safeguards
+
+An in-place code load doesn't kill sockets, but a bad state migration or
+a stuck process would. `gooey_upgrade_gate.erl` and the agent now wrap
+the install in a gate; `docs/hot-upgrade-app-authors.md` is the guide for
+app authors.
+
+Flow, all reported as `EVENT <phase> <detail>` lines before the final
+`OK <vsn>` | `ROLLEDBACK <reasons>` | `FAILED <reason>`:
+
+1. **Pre-flight** - old code no live process still uses is purged; old
+   code that is in use aborts the upgrade (`preflight_aborted`).
+   Connection processes (from the app's `connections` MFA) that don't
+   answer `sys:get_status` in time abort it too. Connection count is
+   recorded.
+2. **Suspend** - all connection processes are suspended, all-or-none; a
+   timeout resumes everything and aborts cleanly.
+3. **Install, not permanent** - `release_handler:install_release`. The
+   generated relup uses `soft_purge`, so a process still in old code
+   refuses the load rather than being killed.
+4. **Migrate** - processes outside the release_handler's supervision
+   tree (release_handler only sees supervised processes) get
+   `sys:change_code` from the agent, using the module's `code_change`.
+5. **Health window** - the release stays un-permanent while the gate
+   watches: lost connections (ratio), abnormal exits, error-level log
+   events, and the app's health MFA.
+6. **Decide** - healthy: `make_permanent` (after a final check for old
+   code `make_permanent` would hard-purge). Unhealthy: suspend,
+   `install_release(previous)`, migrate with `{down, Vsn}`, resume, and
+   verify. If rollback itself fails the agent returns
+   `needs_cold_redeploy` and control-plane calls
+   `Deps.on_needs_cold_redeploy`.
+
+`hot_upgrade.gleam` stores every event in `hot_upgrade_events` (seq
+1..n), sets the attempt `permanent`, `rolled_back`, or `errored`, and
+only updates the instance's release on `permanent`.
+
+Diffing also blocks modules with NIFs/ports (`on_load`, `load_nif`) so
+they force a cold deploy, warns on functions that loop with a local
+self-call inside `receive`, and gives `{advanced, Extra}` updates to
+non-gen_server modules that export `system_code_change/4`.
+
+### Harness
+
+`test/control_plane/hot_upgrade_connections_test.gleam` boots a real
+BEAM node running `test-fixtures/ws_app` (a minimal RFC6455 server, one
+process per connection), opens `GOOEY_HARNESS_CONNECTIONS` (default 500)
+real WebSockets, upgrades under load, and fails on any unexpected
+disconnect. Scenarios: add a function, change state shape (both
+directions), broken upgrade -> rollback, unhealthy upgrade -> rollback,
+stuck process during suspend -> clean abort, two upgrades back to back.
+It needs `erlc` and Linux OTP and uses fixed ports 4300-4351, 4498, 4499.
+
+### Not verified
+
+- Native Windows run of the harness (use Linux/WSL).
+- A real Firecracker VM boot (no `/dev/kvm` here or on GitHub runners).
+- gleam_otp actors: only detection of `system_code_change/4` is
+  implemented, not tested against a real actor.
+- Cold-redeploy fallback is a callback; production wiring to
+  `deploy_cold` is not done.
+
 ## Deliberately out of scope (this task's, not this module's job)
 
-- **Connection draining** - an in-place code load doesn't kill
-  connections on its own, but if a module change affects how in-flight
-  requests are handled mid-upgrade, that's undefined behaviour until the
-  separate "connection-draining safeguards" task lands. Worth knowing
-  before relying on this for a release that changes request-handling
-  code under real traffic.
-- **Automatic rollback/retry across instances or across a whole fleet** -
-  `release_handler`'s own single-node revert-on-failed-install is real
-  and free; anything beyond that (retrying a failed instance, rolling
-  back instances that already succeeded because a later one failed) is
-  the separate, still-Backlog "automatic rollback on failed hot upgrade"
-  task, per the task brief's own explicit scope line.
+- **Fleet-level rollback/retry** - single-node rollback now exists (see
+  "Connection-draining safeguards" below), but retrying a failed
+  instance, or rolling back instances that already succeeded because a
+  later one failed, is still the separate "automatic rollback" policy
+  task. That task becomes policy and configuration on top of this
+  mechanism.
 - **Rollout ordering across a multi-node fleet** - `deploy_hot` upgrades
   every matching instance in one pass, sequentially, in whatever order
   `instances.list_for_placement` returns them. No canary/staged-rollout
@@ -335,6 +391,10 @@ what isn't" precedent as `node-agent/docs/design.md` §5c and
 - `src/control_plane/hot_upgrade.gleam` - orchestration
   (`deploy_hot`), staging (`stage_guest_agent`), and packaging
   (`package_upgrade`).
+- `priv/guest_agent/gooey_upgrade_gate.erl` - pre-flight, migration
+  and health-gate logic.
+- `src/control_plane/persistence/hot_upgrade_events.gleam` - per-attempt
+  event log.
 - `src/control_plane/hot_upgrade_ffi.erl` - the one extra FFI call this
   task needed beyond `hotupgrade.gleam`'s own (`systools:make_script/2`).
 - `priv/guest_agent/gooey_upgrade_agent.erl` - the guest-side agent

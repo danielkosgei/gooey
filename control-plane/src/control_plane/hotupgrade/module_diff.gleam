@@ -72,6 +72,11 @@ pub type BlockReason {
   /// explicitly handled by anything in this module, so blocked rather
   /// than guessed at.
   BehaviourChanged(old: List(String), new: List(String))
+  /// Either version contains a NIF or port driver (an `-on_load`
+  /// attribute, `erlang:load_nif/2`, or `erl_ddll:load*`). Native code
+  /// holds C-level state and code pointers a BEAM code swap knows
+  /// nothing about - always a cold deploy.
+  NativeCode
 }
 
 /// Not blocking on its own - attached to whatever `Action` a module
@@ -88,6 +93,14 @@ pub type BlockReason {
 /// tradeoff.
 pub type Warning {
   OwnsExternalState(kind: String)
+  /// A hand-written process loop (`loop(State) -> receive ... loop(New)`)
+  /// that calls itself locally instead of through its module: a local
+  /// call never switches to new code, so processes running it stay on
+  /// the *old* version until they exit - and a second upgrade's purge
+  /// then targets them. Non-blocking (the runtime pre-flight refuses an
+  /// upgrade that would actually kill such a process), but worth
+  /// surfacing while the code is being written.
+  LocalLoop(function: String)
 }
 
 pub type ModuleDiff {
@@ -129,14 +142,19 @@ fn classify_changed(
   use old_behaviours <- result.try(beam_analysis.module_behaviours(old_path))
   use new_behaviours <- result.try(beam_analysis.module_behaviours(new_path))
   let warnings = warnings_for(new_path)
+  use old_native <- result.try(beam_analysis.module_native(old_path))
+  use new_native <- result.try(beam_analysis.module_native(new_path))
 
   let is_supervisor =
     list.contains(old_behaviours, "supervisor")
     || list.contains(new_behaviours, "supervisor")
 
-  case is_supervisor {
-    True -> Ok(ModuleDiff(module, Blocked(SupervisorChanged), warnings))
-    False ->
+  case old_native || new_native, is_supervisor {
+    // Native code first: nothing about a NIF/port driver can be
+    // reasoned about at the BEAM level, whatever else changed.
+    True, _ -> Ok(ModuleDiff(module, Blocked(NativeCode), warnings))
+    False, True -> Ok(ModuleDiff(module, Blocked(SupervisorChanged), warnings))
+    False, False ->
       classify_non_supervisor(
         module,
         new_path,
@@ -167,7 +185,18 @@ fn classify_non_supervisor(
         || list.contains(new_behaviours, "gen_statem")
 
       case is_stateful_behaviour {
-        False -> Ok(ModuleDiff(module, LoadModule, warnings))
+        False -> {
+          // Not a gen_server/gen_statem, but a hand-rolled `proc_lib` +
+          // `sys` process (which is what `gleam_otp` actors are) is
+          // upgradable the same way if it implements
+          // `system_code_change/4`: it needs the `update` instruction,
+          // not a bare reload, or its state never gets migrated.
+          use new_exports <- result.try(beam_analysis.module_exports(new_path))
+          case list.contains(new_exports, #("system_code_change", 4)) {
+            True -> Ok(ModuleDiff(module, UpdateAdvanced, warnings))
+            False -> Ok(ModuleDiff(module, LoadModule, warnings))
+          }
+        }
         True -> {
           use new_exports <- result.try(beam_analysis.module_exports(new_path))
           case list.contains(new_exports, #("code_change", 3)) {
@@ -211,5 +240,13 @@ fn warnings_for(beam_path: String) -> List(Warning) {
         }
       })
     }
+  }
+  |> list.append(local_loop_warnings(beam_path))
+}
+
+fn local_loop_warnings(beam_path: String) -> List(Warning) {
+  case beam_analysis.local_loops(beam_path) {
+    Ok(loops) -> list.map(loops, LocalLoop)
+    Error(_) -> []
   }
 }

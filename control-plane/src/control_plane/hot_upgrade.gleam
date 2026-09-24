@@ -47,6 +47,7 @@ import control_plane/deploy/node_agent_client.{type Client}
 import control_plane/hotupgrade
 import control_plane/hotupgrade/module_diff
 import control_plane/persistence/hot_upgrade_attempts
+import control_plane/persistence/hot_upgrade_events
 import control_plane/persistence/ids.{
   type ApplicationId, type InstanceId, type NodeId, type RegionId,
   type ReleaseId,
@@ -55,8 +56,11 @@ import control_plane/persistence/instances
 import control_plane/persistence/nodes
 import control_plane/persistence/placements
 import control_plane/persistence/releases
+import filepath
 import gleam/bit_array
 import gleam/crypto
+import gleam/float
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -87,6 +91,15 @@ pub type Deps {
     /// injectable (rather than a hardcoded relative path) so a test
     /// running from a different working directory can still find it.
     guest_agent_source: String,
+    /// Health-gate tunables packaged with every hot upgrade - see
+    /// `GateConfig`.
+    gate_config: GateConfig,
+    /// Called when an attempt ends with the node in a state hot upgrade
+    /// can't recover (the guest agent reports `needs_cold_redeploy`:
+    /// e.g. the rollback itself failed). The caller owns the fallback -
+    /// a cold redeploy needs app/region/resource context this module
+    /// doesn't have - and the alert. Receives the instance and reason.
+    on_needs_cold_redeploy: fn(instances.Instance, String) -> Nil,
   )
 }
 
@@ -129,14 +142,31 @@ pub fn stage_guest_agent(
   patch_entrypoint(release_dir)
 }
 
+/// Compiles *every* `.erl` file next to `source` (the guest agent is
+/// `gooey_upgrade_agent.erl` plus `gooey_upgrade_gate.erl`, the
+/// connection-draining gate it drives) - `source` names the agent file
+/// only so `Deps.guest_agent_source` keeps its one-path shape.
 fn compile_guest_agent(
   ebin_dir: String,
   source: String,
 ) -> Result(Nil, StageError) {
+  let dir = filepath.directory_name(source)
+  use entries <- result.try(
+    simplifile.read_directory(dir)
+    |> result.map_error(fn(err) {
+      CompileFailed(
+        "could not list " <> dir <> ": " <> simplifile.describe_error(err),
+      )
+    }),
+  )
+  let sources =
+    entries
+    |> list.filter(fn(entry) { string.ends_with(entry, ".erl") })
+    |> list.map(fn(entry) { filepath.join(dir, entry) })
   case
     shell.run(
       command: "erlc",
-      args: ["-o", ebin_dir, source],
+      args: list.append(["-o", ebin_dir], sources),
       cwd: None,
       env: [],
       timeout_ms: Some(30_000),
@@ -192,6 +222,78 @@ pub type PackageError {
   PackageCreateFailed(reason: String)
 }
 
+/// Tunables for the post-upgrade health gate (see
+/// `priv/guest_agent/gooey_upgrade_gate.erl`, which reads these from a
+/// `gate.config` term file packaged alongside the release).
+/// `connections`/`health` are `#(Module, Function)` pairs an *app*
+/// exports: `connections` returns the app's long-lived connection
+/// processes (`[pid]`, or `[#(Type, [pid])]`), `health` returns `ok` or
+/// `{error, Reason}`. Both optional - without `connections` the gate
+/// still watches error reports and `health`.
+pub type GateConfig {
+  GateConfig(
+    window_ms: Int,
+    poll_ms: Int,
+    suspend_timeout_ms: Int,
+    code_change_timeout_ms: Int,
+    probe_timeout_ms: Int,
+    max_abnormal_exits: Int,
+    max_lost_ratio: Float,
+    max_error_reports: Int,
+    connections: Option(#(String, String)),
+    health: Option(#(String, String)),
+  )
+}
+
+/// A 30s window, no tolerated abnormal exits or error reports, and up
+/// to 5% of connections allowed to close on their own (normal churn).
+pub fn default_gate_config() -> GateConfig {
+  GateConfig(
+    window_ms: 30_000,
+    poll_ms: 500,
+    suspend_timeout_ms: 5000,
+    code_change_timeout_ms: 5000,
+    probe_timeout_ms: 1000,
+    max_abnormal_exits: 0,
+    max_lost_ratio: 0.05,
+    max_error_reports: 0,
+    connections: None,
+    health: None,
+  )
+}
+
+/// Renders `config` as the Erlang proplist term file the guest reads.
+pub fn render_gate_config(config: GateConfig) -> String {
+  let mfa = fn(key: String, value: Option(#(String, String))) {
+    case value {
+      Some(#(m, f)) -> ["{" <> key <> ",{" <> m <> "," <> f <> "}}"]
+      None -> []
+    }
+  }
+  let entries =
+    list.flatten([
+      [
+        "{window_ms," <> int.to_string(config.window_ms) <> "}",
+        "{poll_ms," <> int.to_string(config.poll_ms) <> "}",
+        "{suspend_timeout_ms,"
+          <> int.to_string(config.suspend_timeout_ms)
+          <> "}",
+        "{code_change_timeout_ms,"
+          <> int.to_string(config.code_change_timeout_ms)
+          <> "}",
+        "{probe_timeout_ms," <> int.to_string(config.probe_timeout_ms) <> "}",
+        "{max_abnormal_exits,"
+          <> int.to_string(config.max_abnormal_exits)
+          <> "}",
+        "{max_lost_ratio," <> float.to_string(config.max_lost_ratio) <> "}",
+        "{max_error_reports," <> int.to_string(config.max_error_reports) <> "}",
+      ],
+      mfa("connections", config.connections),
+      mfa("health", config.health),
+    ])
+  "[" <> string.join(entries, ",\n ") <> "].\n"
+}
+
 /// Packages everything the guest agent needs for one hot upgrade into
 /// a single gzip tar at `dest_tar_path`: the new `release.rel`,
 /// `relup`, and *every* app's full new `ebin/` (not just the changed
@@ -206,6 +308,7 @@ pub fn package_upgrade(
   work_dir: String,
   release_app: String,
   new_vsn: String,
+  gate: GateConfig,
   dest_tar_path: String,
 ) -> Result(Nil, PackageError) {
   let staging = work_dir <> "/package-staging"
@@ -255,6 +358,13 @@ pub fn package_upgrade(
   use Nil <- result.try(
     make_script(staging <> "/start", app_path_dirs(report, staging))
     |> result.map_error(fn(err) { PackageStageFailed(err) }),
+  )
+
+  use Nil <- result.try(
+    simplifile.write(staging <> "/gate.config", render_gate_config(gate))
+    |> result.map_error(fn(err) {
+      PackageStageFailed(simplifile.describe_error(err))
+    }),
   )
 
   tar_ffi.create_gzip(staging, dest_tar_path)
@@ -483,7 +593,14 @@ fn build_and_upload_package(
 ) -> Result(PackageRef, HotDeployError) {
   let tar_path = "/tmp/gooey-hotupgrade-pkg-" <> uuid.v4_string() <> ".tar.gz"
   use Nil <- result.try(
-    package_upgrade(report, work_dir, release_app, new_vsn, tar_path)
+    package_upgrade(
+      report,
+      work_dir,
+      release_app,
+      new_vsn,
+      deps.gate_config,
+      tar_path,
+    )
     |> result.map_error(PackageFailed),
   )
   use bytes <- result.try(
@@ -576,43 +693,61 @@ fn attempt_instance(
                 package_sha256: package_ref.sha256,
               ),
             )
-          record_outcome(deps.db, attempt, instance, new_release_id, outcome)
+          record_outcome(deps, attempt, instance, new_release_id, outcome)
         }
       }
   }
 }
 
 fn record_outcome(
-  db: pog.Connection,
+  deps: Deps,
   attempt: hot_upgrade_attempts.Attempt,
   instance: instances.Instance,
   new_release_id: ReleaseId,
   outcome: Result(
-    node_agent_client.HotUpgradeResult,
+    node_agent_client.HotUpgradeReply,
     node_agent_client.ClientError,
   ),
 ) -> node_agent_client.HotUpgradeResult {
+  let db = deps.db
   case outcome {
-    Ok(node_agent_client.Permanent) -> {
-      let _ =
-        hot_upgrade_attempts.update_status(
-          db,
-          attempt.id,
-          hot_upgrade_attempts.Permanent,
-          None,
-        )
-      let _ = instances.update_release(db, instance.id, new_release_id)
-      node_agent_client.Permanent
-    }
-    Ok(node_agent_client.UpgradeFailed(reason)) -> {
-      let _ =
-        hot_upgrade_attempts.update_status(
-          db,
-          attempt.id,
-          hot_upgrade_attempts.Failed,
-          Some(reason),
-        )
-      node_agent_client.UpgradeFailed(reason)
+    Ok(node_agent_client.HotUpgradeReply(result, events)) -> {
+      store_events(db, attempt, events)
+      case result {
+        node_agent_client.Permanent -> {
+          let _ =
+            hot_upgrade_attempts.update_status(
+              db,
+              attempt.id,
+              hot_upgrade_attempts.Permanent,
+              None,
+            )
+          let _ = instances.update_release(db, instance.id, new_release_id)
+          Nil
+        }
+        node_agent_client.RolledBack(reason) -> {
+          // The instance stays on its old release: no `update_release`.
+          let _ =
+            hot_upgrade_attempts.update_status(
+              db,
+              attempt.id,
+              hot_upgrade_attempts.RolledBack,
+              Some(reason),
+            )
+          Nil
+        }
+        node_agent_client.UpgradeFailed(reason) -> {
+          let _ =
+            hot_upgrade_attempts.update_status(
+              db,
+              attempt.id,
+              hot_upgrade_attempts.Failed,
+              Some(reason),
+            )
+          escalate_if_unrecoverable(deps, instance, reason)
+        }
+      }
+      result
     }
     Error(client_err) -> {
       let reason = string.inspect(client_err)
@@ -625,6 +760,34 @@ fn record_outcome(
         )
       node_agent_client.UpgradeFailed(reason)
     }
+  }
+}
+
+/// Persists the guest agent's step log, numbered from 1. A failed write
+/// is dropped: losing a log line must not change the attempt's outcome.
+fn store_events(
+  db: pog.Connection,
+  attempt: hot_upgrade_attempts.Attempt,
+  events: List(String),
+) -> Nil {
+  list.index_map(events, fn(line, index) {
+    let #(phase, detail) = hot_upgrade_events.parse_line(line)
+    let _ = hot_upgrade_events.append(db, attempt.id, index + 1, phase, detail)
+    Nil
+  })
+  Nil
+}
+
+/// The guest agent marks failures it can't recover from (rollback failed,
+/// node left mid-upgrade) with `needs_cold_redeploy`.
+fn escalate_if_unrecoverable(
+  deps: Deps,
+  instance: instances.Instance,
+  reason: String,
+) -> Nil {
+  case string.contains(reason, "needs_cold_redeploy") {
+    True -> deps.on_needs_cold_redeploy(instance, reason)
+    False -> Nil
   }
 }
 

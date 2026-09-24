@@ -8,7 +8,40 @@
 %% `{packet, line}`-framed replies to a single request, so one function
 %% serves both.
 -module(hot_upgrade_test_ffi).
--export([spawn_guest/4, stop_guest/1, tcp_request/3]).
+-export([spawn_guest/4, stop_guest/1, tcp_request/3, upgrade_async/2, upgrade_await/2]).
+
+%% Sends a hot-upgrade request and collects every EVENT line up to and
+%% including the final OK/ROLLEDBACK/FAILED line. Runs in its own
+%% process so a test can act (e.g. send traffic) while it is in flight.
+upgrade_async(TcpPort, RequestBytes) ->
+    Self = self(),
+    Ref = make_ref(),
+    spawn(fun() -> Self ! {Ref, upgrade_lines(TcpPort, RequestBytes)} end),
+    Ref.
+
+upgrade_await(Ref, TimeoutMs) ->
+    receive {Ref, Result} -> Result after TimeoutMs -> {error, <<"timeout">>} end.
+
+upgrade_lines(TcpPort, RequestBytes) ->
+    case gen_tcp:connect({127, 0, 0, 1}, TcpPort, [binary, {active, false}, {packet, line}], 10000) of
+        {ok, Sock} ->
+            ok = gen_tcp:send(Sock, RequestBytes),
+            R = collect_lines(Sock, []),
+            gen_tcp:close(Sock),
+            R;
+        {error, Reason} -> {error, format_reason(Reason)}
+    end.
+
+collect_lines(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 180000) of
+        {ok, Line} ->
+            Trimmed = string:trim(Line),
+            case Trimmed of
+                <<"EVENT ", _/binary>> -> collect_lines(Sock, [Trimmed | Acc]);
+                _ -> {ok, lists:reverse([Trimmed | Acc])}
+            end;
+        {error, Reason} -> {error, format_reason(Reason)}
+    end.
 
 spawn_guest(Cmd, Args, Cwd, Env) ->
     CmdStr = unicode:characters_to_list(Cmd),
@@ -67,14 +100,19 @@ tcp_request(TcpPort, RequestBytes, TimeoutMs) ->
     case gen_tcp:connect({127, 0, 0, 1}, TcpPort, [binary, {active, false}, {packet, line}], TimeoutMs) of
         {ok, Sock} ->
             ok = gen_tcp:send(Sock, RequestBytes),
-            Result = case gen_tcp:recv(Sock, 0, TimeoutMs) of
-                {ok, Line} -> {ok, Line};
-                {error, Reason} -> {error, format_reason(Reason)}
-            end,
+            Result = recv_until_final(Sock, TimeoutMs, <<>>),
             gen_tcp:close(Sock),
             Result;
         {error, Reason} ->
             {error, format_reason(Reason)}
+    end.
+
+recv_until_final(Sock, TimeoutMs, Acc) ->
+    case gen_tcp:recv(Sock, 0, TimeoutMs) of
+        {ok, <<"EVENT ", _/binary>> = Line} ->
+            recv_until_final(Sock, TimeoutMs, <<Acc/binary, Line/binary>>);
+        {ok, Line} -> {ok, <<Acc/binary, Line/binary>>};
+        {error, Reason} -> {error, format_reason(Reason)}
     end.
 
 format_reason(Reason) ->
