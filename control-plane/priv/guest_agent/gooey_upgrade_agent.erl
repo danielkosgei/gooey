@@ -224,6 +224,7 @@ exclusively(TargetVsn, Fun) ->
         error:badarg -> {failed, busy}
     end.
 
+outcome_of({already_replied, Result}) -> outcome_of(Result);
 outcome_of({ok, _}) -> permanent;
 outcome_of({rolled_back, _}) -> rolled_back;
 outcome_of({failed, _}) -> failed.
@@ -382,7 +383,8 @@ guarded_install(Conn, Cfg, Pre, Mods, CurrentVsn, NewVsn, T0, CcMods, Managed, T
                         %% the node's in-memory state lost. This process is
                         %% about to be killed with everything else.
                         emit(Conn, "install_failed_node_restarting", "~p", [Reason]),
-                        {rolled_back, [{install_failed_node_restarting_on, CurrentVsn, Reason}]};
+                        reply_before_restart(Conn, NewVsn,
+                            {rolled_back, [{install_failed_node_restarting_on, CurrentVsn}]});
                     false ->
                         %% Failed cleanly before the point of no return (e.g.
                         %% `{old_processes, Mod}` from a soft purge) - nothing changed.
@@ -451,6 +453,17 @@ node_restarting() ->
         {stopping, _} -> true;
         _ -> false
     end.
+
+%% init is already taking the node down: this process can be killed at
+%% any moment, so the outcome is recorded and the final line sent *now*,
+%% not on the way back up the call stack (on a 1-vCPU VM the kill won
+%% that race - node-agent saw the connection drop instead of the reply).
+%% The reason is kept short for the same reason; the full one is in the
+%% event just sent.
+reply_before_restart(Conn, TargetVsn, Result) ->
+    record_outcome(TargetVsn, outcome_of(Result)),
+    send_reply(Conn, Result),
+    {already_replied, Result}.
 
 install_opts(Cfg) ->
     [{update_paths, true},
@@ -527,7 +540,8 @@ rollback(Conn, Cfg, Pre, CurrentVsn, NewVsn, Reasons, T0, CcMods, Managed, Migra
                             %% point of no return: OTP restarts the node on the
                             %% permanent (old) release anyway.
                             emit(Conn, "rollback_failed_node_restarting", "~p", [RbReason]),
-                            {rolled_back, [{rollback_restarted_node_on, CurrentVsn, RbReason} | Reasons]};
+                            reply_before_restart(Conn, NewVsn,
+                                {rolled_back, [{rollback_restarted_node_on, CurrentVsn} | Reasons]});
                         false ->
                             emit(Conn, "rollback_failed", "~p new=~s", [RbReason, NewVsn]),
                             {failed, {needs_restart, {rollback_failed, RbReason, Reasons}}}
@@ -768,6 +782,8 @@ root_dir() ->
         Dir -> Dir
     end.
 
+send_reply(_Conn, {already_replied, _}) ->
+    ok;
 send_reply(Conn, {status, Line}) ->
     gen_tcp:send(Conn, [Line, "\n"]);
 send_reply(Conn, {ok, Vsn}) ->

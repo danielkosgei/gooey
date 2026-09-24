@@ -563,13 +563,68 @@ fn resolve(
         }
       }
     node_agent_client.Lost(reason) ->
-      recover_by_restart(
+      recover_lost(
         deps,
+        deploy,
         attempt,
         instance,
-        "node went away mid-upgrade (" <> reason <> ")",
+        reason,
+        deps.vm_stop_timeout_ms,
       )
     node_agent_client.InProgress -> attempt.status
+  }
+}
+
+/// The connection to the guest dropped before a verdict. That's either a
+/// node that went away (halted, VM stopped) - restart it - or one that
+/// OTP restarted in place after a failed install, which comes back up on
+/// its own, on the old release. So ask the guest first, and only restart
+/// a VM that has actually stopped. (Found on a real VM: a crash in
+/// `code_change` restarted the node in place faster than the guest agent
+/// could send its verdict.)
+fn recover_lost(
+  deps: RolloutDeps,
+  deploy: HotDeploy,
+  attempt: Attempt,
+  instance: instances.Instance,
+  reason: String,
+  budget_ms: Int,
+) -> AttemptStatus {
+  let went_away = "node went away mid-upgrade (" <> reason <> ")"
+  case target_for(deps, instance) {
+    Error(Nil) -> recover_by_restart(deps, attempt, instance, went_away)
+    Ok(#(_, client, vm_id)) ->
+      case node_agent_client.release_status(client, vm_id) {
+        Ok(status) if !status.busy ->
+          resolve(
+            deps,
+            deploy,
+            attempt,
+            instance,
+            guest_outcome(deploy, status),
+            deploy.to_vsn,
+          )
+        _ ->
+          case node_agent_client.get_vm_status(client, vm_id) {
+            Ok(node_agent_client.Stopped)
+            | Ok(node_agent_client.Crashed(_))
+            | Error(node_agent_client.NotFound) ->
+              recover_by_restart(deps, attempt, instance, went_away)
+            _ if budget_ms <= 0 ->
+              recover_by_restart(deps, attempt, instance, went_away)
+            _ -> {
+              process.sleep(deps.poll_interval_ms)
+              recover_lost(
+                deps,
+                deploy,
+                attempt,
+                instance,
+                reason,
+                budget_ms - deps.poll_interval_ms,
+              )
+            }
+          }
+      }
   }
 }
 

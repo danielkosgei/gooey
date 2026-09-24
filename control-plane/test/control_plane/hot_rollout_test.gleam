@@ -134,6 +134,41 @@ pub fn a_node_that_went_away_is_restarted_on_the_old_release_test() {
   assert release_of(db, instance) == env.old_release
 }
 
+/// The relay lost the guest, but the VM never stopped: OTP restarted the
+/// node in place after a crash in `code_change`, faster than the guest
+/// agent could reply (seen on a real VM). The guest's own STATUS settles
+/// it - no VM restart, no alert.
+pub fn a_node_restarted_in_place_is_not_restarted_again_test() {
+  use db <- with_db()
+  let env = setup(db, 1, Error("must not be called"))
+  let assert [instance] = env.instances
+  let vm = vm_path(instance)
+  upgrade_starts(env, vm)
+  script(env, "GET", vm <> "/hot-upgrade", [
+    #(
+      200,
+      progress_json("lost", "1.0.1", "closed after 1 event(s)", [
+        "install_failed_node_restarting {code_change_failed}",
+      ]),
+    ),
+  ])
+  script(env, "GET", vm, [vm_status(instance, "running")])
+  script(env, "GET", vm <> "/release-status", [
+    #(
+      200,
+      "{\"current\":\"1.0.0\",\"permanent\":\"1.0.0\",\"busy\":false,\"last\":\"1.0.1:in_progress\"}",
+    ),
+  ])
+
+  let assert Ok(outcome) = hot_rollout.continue(env.deps, env.deploy)
+
+  let assert [attempt] = outcome.attempts
+  assert attempt.status == hot_upgrade_attempts.RolledBack
+  assert outcome.deploy.status == hot_upgrade_attempts.RolledBack
+  assert process.receive(env.restarts, 100) == Error(Nil)
+  assert process.receive(env.alerts, 100) == Error(Nil)
+}
+
 pub fn a_failed_restart_is_rollback_failed_and_raises_the_alert_test() {
   use db <- with_db()
   let env = setup(db, 1, Error("no capacity"))
