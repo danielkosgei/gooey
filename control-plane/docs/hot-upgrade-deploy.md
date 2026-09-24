@@ -359,10 +359,63 @@ directions), broken upgrade -> rollback, unhealthy upgrade -> rollback,
 stuck process during suspend -> clean abort, two upgrades back to back.
 It needs `erlc` and Linux OTP and uses fixed ports 4300-4351, 4498, 4499.
 
+### On a real Firecracker VM
+
+`node-agent-bare-metal.yml` with `checks=hot-upgrade` (manual dispatch,
+runs on the self-hosted kvm runner) repeats the harness end to end on a
+real VM, through the production path:
+
+```bash
+gh workflow run node-agent-bare-metal.yml --ref <branch> -f checks=hot-upgrade -f image_pipeline_run_id=<recent image-pipeline run>
+```
+
+- A hosted job exports the fixture app
+  (`test/control_plane/hot_upgrade_bare_metal_fixtures.gleam`: a 1.0.0
+  shipment with the guest agent staged, plus upgrade packages built by
+  `hotupgrade.diff_releases` + `hot_upgrade.package_upgrade`) and bakes
+  the release into image-pipeline's own rootfs
+  (`image-pipeline/rootfs/swap-release.sh`).
+- The kvm runner boots it through the real node-agent binary, holds 500
+  WebSocket connections from the host (`node-agent/examples/ws_load.rs`)
+  and applies `plan.txt` through `POST /vms/:id/hot-upgrade`: add a
+  function (permanent), change every connection's state shape
+  (permanent), an unhealthy release (rolled back). It fails on any
+  disconnect, counter gap, or unexpected outcome
+  (`node-agent/verify-hot-upgrade.sh`).
+
+First passing run (2026-09-24, run 35944572571): 500 connections, 60,299
+messages, 0 disconnects, 0 gaps; connections suspended for 18-22 ms per
+upgrade, rollback completed in 1.1 s.
+
+Getting there found three real bugs, all fixed:
+
+1. **Host OTP versions leaked into the node.** The package's `.rel` and
+   `start.boot` are generated on the control-plane host, and
+   `install_release` loads the boot script's app specs - so after one
+   upgrade the node reported the *host's* kernel/stdlib/sasl versions and
+   env defaults. The guest agent now pins apps the package doesn't ship
+   to the node's own versions and regenerates `start.boot` on the node
+   (`pin_node_versions`/`make_boot`).
+2. **Guest networking never worked.** node-agent's `ip=` kernel argument
+   was missing its gateway field, so the kernel looked for a device
+   named `off`, gave up after 12 s, and left `eth0` down. No VM was
+   reachable over its tap link (the hot-upgrade relay included), and
+   every boot lost 12 s. Fixed in `vm_manager.rs`'s `boot_args`; the
+   fixture app now listens about 2 s after `POST /vms`.
+3. **Guests wrote into the shared cached rootfs.** node-agent attached
+   the content-addressed image read-write. Fixed separately (per-VM
+   rootfs copies, PR #35).
+
+**Known gap: a restart undoes a hot upgrade.** The VM boots `entrypoint.sh`
+from its image, not the release `RELEASES` marks permanent, and with
+per-VM rootfs copies the upgraded files are gone after a stop anyway -
+while control-plane has already moved the instance to the new release.
+Needs its own task (rebuild/redeploy the image for the new release, or
+boot from `RELEASES`).
+
 ### Not verified
 
-- Native Windows run of the harness (use Linux/WSL).
-- A real Firecracker VM boot (no `/dev/kvm` here or on GitHub runners).
+- Native Windows run of the harness: out of scope (production is Linux).
 - gleam_otp actors: only detection of `system_code_change/4` is
   implemented, not tested against a real actor.
 - Cold-redeploy fallback is a callback; production wiring to
@@ -371,7 +424,7 @@ It needs `erlc` and Linux OTP and uses fixed ports 4300-4351, 4498, 4499.
 ## Deliberately out of scope (this task's, not this module's job)
 
 - **Fleet-level rollback/retry** - single-node rollback now exists (see
-  "Connection-draining safeguards" below), but retrying a failed
+  "Connection-draining safeguards" above), but retrying a failed
   instance, or rolling back instances that already succeeded because a
   later one failed, is still the separate "automatic rollback" policy
   task. That task becomes policy and configuration on top of this
@@ -405,6 +458,12 @@ It needs `erlc` and Linux OTP and uses fixed ports 4300-4351, 4498, 4499.
   the control-plane -> node-agent HTTP call.
 - `node-agent/src/hotupgrade.rs` - the node-agent -> guest TCP relay.
 - `node-agent/src/api.rs`'s `POST /vms/:id/hot-upgrade` route.
+- `node-agent/verify-hot-upgrade.sh`, `node-agent/examples/ws_load.rs`,
+  `test/control_plane/hot_upgrade_bare_metal_fixtures.gleam` - the real
+  VM check.
+- `node-agent/verify-hot-upgrade.sh`, `node-agent/examples/ws_load.rs`,
+  `test/control_plane/hot_upgrade_bare_metal_fixtures.gleam` - the real
+  VM check.
 - `test/control_plane/hot_upgrade_agent_test.gleam` - the real,
   end-to-end zero-restart proof.
 - `test/control_plane/hot_upgrade_test.gleam` - `stage_guest_agent`/

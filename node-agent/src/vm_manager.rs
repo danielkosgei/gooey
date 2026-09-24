@@ -381,7 +381,7 @@ impl Launcher for FirecrackerLauncher {
             &socket_path,
             config,
             &tap_name,
-            &addresses.guest_ip,
+            &addresses,
             &kernel_path,
             &rootfs_path,
             &erts_path,
@@ -417,17 +417,14 @@ impl FirecrackerLauncher {
         socket_path: &std::path::Path,
         config: &VmConfig,
         tap_name: &str,
-        guest_ip: &str,
+        addresses: &network::TapAddresses,
         kernel_path: &std::path::Path,
         rootfs_path: &std::path::Path,
         erts_path: &std::path::Path,
     ) -> Result<(), firecracker::ClientError> {
         let client = firecracker::Client::new(socket_path);
         client.wait_until_ready(self.api_ready_timeout)?;
-        client.set_boot_source(
-            &kernel_path.display().to_string(),
-            &format!("console=ttyS0 reboot=k panic=1 ip={guest_ip}::255.255.255.252::eth0:off"),
-        )?;
+        client.set_boot_source(&kernel_path.display().to_string(), &boot_args(addresses))?;
         client.set_drive("rootfs", &rootfs_path.display().to_string(), true, false)?;
         // Registered *after* the root drive, deliberately: the kernel
         // enumerates virtio-blk devices in the order Firecracker's API
@@ -467,6 +464,27 @@ fn parse_release_crash_reason(console_log: &str) -> Option<String> {
     } else {
         Some(line.trim().to_string())
     }
+}
+
+/// The guest's kernel command line. Its network comes from the kernel's
+/// own static IP config (`CONFIG_IP_PNP`, see
+/// image-pipeline/kernel/reference-configs/README.md), whose format is
+/// positional: `ip=<client>:<server>:<gateway>:<netmask>:<hostname>:<device>:<autoconf>`.
+/// An earlier version dropped the gateway field, which shifted the
+/// netmask into the gateway slot and `off` into the device slot: the
+/// kernel waited 12 seconds for a device named `off` and left `eth0`
+/// unconfigured - found on the first real hot-upgrade run, where the
+/// host couldn't reach the guest at all.
+fn boot_args(addresses: &network::TapAddresses) -> String {
+    let host_ip = addresses
+        .host_cidr
+        .split('/')
+        .next()
+        .unwrap_or(&addresses.host_cidr);
+    format!(
+        "console=ttyS0 reboot=k panic=1 ip={}::{host_ip}:255.255.255.252::eth0:off",
+        addresses.guest_ip
+    )
 }
 
 fn tap_name_for(vm_id: &str) -> String {
@@ -773,6 +791,34 @@ mod tests {
         let manager = VmManager::new(Arc::new(FakeLauncher::default()));
         let result = manager.stop_vm("does-not-exist", false);
         assert!(matches!(result, Err(VmError::NotFound(_))));
+    }
+
+    #[test]
+    fn boot_args_put_each_static_ip_field_in_its_kernel_position() {
+        let addresses = network::TapAddresses {
+            host_cidr: "172.16.42.161/30".to_string(),
+            guest_ip: "172.16.42.162".to_string(),
+        };
+        let args = boot_args(&addresses);
+        let ip = args
+            .split(' ')
+            .find_map(|arg| arg.strip_prefix("ip="))
+            .expect("an ip= argument");
+        let fields: Vec<&str> = ip.split(':').collect();
+        // client:server:gateway:netmask:hostname:device:autoconf
+        assert_eq!(
+            fields,
+            vec![
+                "172.16.42.162",
+                "",
+                "172.16.42.161",
+                "255.255.255.252",
+                "",
+                "eth0",
+                "off"
+            ]
+        );
+        assert!(args.starts_with("console=ttyS0 reboot=k panic=1 "));
     }
 
     #[test]
