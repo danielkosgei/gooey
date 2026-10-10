@@ -73,17 +73,28 @@ jobs:
           grep -v '^#' .garage-credentials >> "$GITHUB_ENV"
       - name: Build the build-sandbox image
         run: docker build -t gooey-build-sandbox:latest -f build-sandbox/Dockerfile build-sandbox/
-      # `mc`'s own binary downloads (dl.min.io) now require an account -
-      # extracting it from quay.io/minio/mc (still openly pullable) is this
-      # repo's workaround, found via a real 410 Gone from dl.min.io, not
-      # guessed. See artifact_storage.gleam's module doc for why `mc` is
-      # used at all instead of a hand-rolled S3 client.
+      # `mc` can't be downloaded prebuilt any more: dl.min.io's binaries need
+      # an account (a 410 Gone), and quay.io/minio/mc stopped allowing
+      # anonymous pulls (a 401 that broke CI on 2026-10-10). So it's built
+      # from MinIO's own source, pinned to a release, and cached. See
+      # artifact_storage.gleam's module doc for why `mc` is used at all
+      # instead of a hand-rolled S3 client.
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.23"
+          cache: false
+      - uses: actions/cache@v4
+        id: mc-cache
+        with:
+          path: ~/mc-bin
+          key: mc-RELEASE.2025-08-13T08-35-41Z-${{ runner.os }}
       - name: Install mc
         run: |
-          docker create --name mc-extract quay.io/minio/mc:latest
-          docker cp mc-extract:/usr/bin/mc /usr/local/bin/mc
-          docker rm mc-extract
-          chmod +x /usr/local/bin/mc
+          set -euo pipefail
+          if [ ! -x "$HOME/mc-bin/mc" ]; then
+            GOBIN="$HOME/mc-bin" go install github.com/minio/mc@RELEASE.2025-08-13T08-35-41Z
+          fi
+          sudo install -m 0755 "$HOME/mc-bin/mc" /usr/local/bin/mc
           mc --version
 
       # deploy_test.gleam / deploy/node_agent_client_test.gleam run the
