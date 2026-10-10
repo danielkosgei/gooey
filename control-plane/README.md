@@ -26,7 +26,8 @@ Gooey.
 - `src/control_plane/hot_upgrade.gleam` — the hot-upgrade deploy strategy
   itself: packages `hotupgrade.gleam`'s own diff/relup output and drives
   every running instance of an app/region through a real, in-place
-  `release_handler` code swap (implemented; see below).
+  `release_handler` code swap, rolled back automatically when an upgrade
+  fails its soak window (implemented; see below).
 - `priv/guest_agent/gooey_upgrade_agent.erl` — the small, dependency-free
   Erlang module that actually runs `release_handler` inside a deployed
   release's own BEAM node, staged into every shipment by
@@ -322,7 +323,11 @@ anything the appup didn't touch. See
 design, including the reachability problem (node-agent, not control-
 plane, is the only thing that shares a host with a VM it started) and
 four real `release_handler` behaviors found only by decompiling its own
-abstract code.
+abstract code. An upgrade soaks before it is made permanent, and one
+that breaks - crash loop, failed health checks, a hung app, a crash in
+`code_change`, a node that halts - is rolled back automatically, one
+rollout at a time, with every step recorded ("Automatic rollback" in the
+same doc).
 
 - `src/control_plane/hot_upgrade.gleam` — orchestration (`deploy_hot`),
   guest-agent staging (`stage_guest_agent`), and packaging
@@ -332,12 +337,18 @@ abstract code.
 - `priv/guest_agent/gooey_upgrade_agent.erl` — runs *inside* a deployed
   release's own BEAM node; the thing that actually calls
   `release_handler`.
-- `src/control_plane/persistence/hot_upgrade_attempts.gleam` — per-
-  instance attempt tracking (`pending`/`installed`/`permanent`/`failed`).
-- `src/control_plane/deploy/node_agent_client.gleam`'s `hot_upgrade` —
-  the control-plane -> node-agent HTTP call.
-- `../node-agent/src/hotupgrade.rs` + `POST /vms/:id/hot-upgrade` in
-  `../node-agent/src/api.rs` — the node-agent -> guest TCP relay.
+- `src/control_plane/hot_rollout.gleam` — the rollout state machine
+  (`upgrading -> soaking -> committed | rolling_back -> rolled_back |
+  rollback_failed`), resumable after a restart.
+- `src/control_plane/persistence/hot_deploys.gleam` and
+  `hot_upgrade_attempts.gleam` — per-rollout and per-instance records;
+  `hot_upgrade_events.gleam` — every step each node reported.
+- `src/control_plane/deploy/node_agent_client.gleam`'s
+  `start_hot_upgrade`/`upgrade_progress`/`start_hot_downgrade`/
+  `release_status` — the control-plane -> node-agent HTTP calls.
+- `../node-agent/src/hotupgrade.rs`, `upgrade_sessions.rs` and the
+  `/vms/:id/hot-upgrade`, `/hot-downgrade` and `/release-status` routes
+  in `../node-agent/src/api.rs` — the node-agent -> guest relay.
 
 Needs no external services for the core proof - `test/control_plane/
 hot_upgrade_agent_test.gleam` compiles real fixtures and boots a real,

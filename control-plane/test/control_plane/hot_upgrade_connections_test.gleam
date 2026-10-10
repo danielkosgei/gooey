@@ -529,7 +529,6 @@ fn ws_cast_subset(clients: Clients, skip: Int, count: Int, text: String) -> Nil
 /// just loaded), so each round trip below pairs the two real versions.
 pub fn state_migrations_convert_both_directions_test() {
   let root = "/tmp/gooey-migration-units-" <> uuid.v4_string()
-  let v1 = migration_dir(root, "v1", ["v1"])
   let v2 = migration_dir(root, "v2", ["v1", "v2_add_function"])
   let v3 = migration_dir(root, "v3", ["v1", "v3_state_change"])
   let v4 = migration_dir(root, "v4", ["v1", "v3_state_change", "v4_broken"])
@@ -541,20 +540,22 @@ pub fn state_migrations_convert_both_directions_test() {
   // v2 changes no state: identity, both ways.
   assert converts(v2, "vsn", s1, s1)
   assert converts(v2, "{down, vsn}", s1, s1)
-  // v1 -> v2-shape (adds `label`), and back down through the *old* code.
+  // v1 -> v2-shape (adds `label`), and back down - OTP runs a downgrade's
+  // `code_change` in the *newer* code (the one being rolled back), before
+  // the older code is loaded back.
   assert converts(v3, "vsn", s1, s2)
-  assert converts(v1, "{down, vsn}", s2, s1)
+  assert converts(v3, "{down, vsn}", s2, s1)
   // v2-shape -> v3-shape (adds `seen`), and back.
   assert converts(v4, "vsn", s2, s3)
-  assert converts(v3, "{down, vsn}", s3, s2)
-  // A version-skipping migration converts in one hop, and the old code
-  // still knows how to drop *all* the fields it has never heard of.
+  assert converts(v4, "{down, vsn}", s3, s2)
+  // A version-skipping upgrade converts in one hop.
   assert converts(v4, "vsn", s1, s3)
-  assert converts(v1, "{down, vsn}", s3, s1)
-  // Migrating an already-migrated state is a no-op (an interrupted or
-  // repeated upgrade can't double-apply a field).
+  // Migrating an already-migrated state is a no-op either way (an
+  // interrupted or repeated upgrade or rollback can't double-apply).
   assert converts(v3, "vsn", s2, s2)
   assert converts(v4, "vsn", s3, s3)
+  assert converts(v3, "{down, vsn}", s1, s1)
+  assert converts(v4, "{down, vsn}", s2, s2)
   let _ = simplifile.delete(root)
   Nil
 }

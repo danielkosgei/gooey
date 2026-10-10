@@ -17,15 +17,19 @@
 %%      and then crashes on its first message after the new code, with
 %%      old-shaped state, loads; confirmed by reading
 %%      `release_handler_1:suspend/3`).
-%%   2. `begin_window/3` + `run_window/3` - after
+%%   2. `begin_window/3` + `run_window/3` - the soak window: after
 %%      `release_handler:install_release/2` but *before*
 %%      `make_permanent/1`, watch the node for the configured window and
-%%      decide healthy/unhealthy: abnormal exits among the connection
-%%      processes that existed before the upgrade, connections lost,
-%%      error-level log reports (crash/supervisor reports), the
-%%      app-defined health function, and - just before permanence -
-%%      processes still running old code (`make_permanent` hard-purges
-%%      leftover old code, which would kill them).
+%%      decide healthy/unhealthy. Signals: the release app still running
+%%      (if it was when the window opened), a crash loop (supervisor
+%%      child restarts over a rate, or any supervisor giving up - see
+%%      "Crash-loop detection" below), consecutive failed or timed-out
+%%      runs of the app-defined health function, abnormal exits among the
+%%      connection processes that existed before the upgrade, connections
+%%      lost, optionally error-level log events, and - just before
+%%      permanence - processes still running old code (`make_permanent`
+%%      hard-purges leftover old code, which would kill them). Restarts
+%%      and failed probes during the first `grace_ms` don't count.
 %%   3. `end_window/1` - tear the monitors/log handler down.
 %%
 %% Everything here is read-only against the running system: it never
@@ -48,8 +52,17 @@
 %%   max_abnormal_exits              - abnormal exits among pre-upgrade connection pids
 %%   max_lost_ratio                  - fraction of pre-upgrade connections allowed to be gone
 %%   max_error_reports               - error-level log events allowed during the window
+%%                                     (`infinity` disables the signal)
 %%   connections                     - {Module, Function}: () -> [pid()] | [{Type, [pid()]}]
 %%   health                          - {Module, Function}: () -> ok | {error, Reason}
+%%   grace_ms                        - start of the window in which restarts and
+%%                                     failed health probes don't count (warm-up)
+%%   health_failures                 - consecutive failed probes that fail the window
+%%   health_timeout_ms               - a probe that hasn't returned by then has failed
+%%   max_restarts, restart_window_ms - supervisor child restarts within the sliding
+%%                                     window that count as a crash loop
+%%   app                             - the release app (set by the agent): if it was
+%%                                     running when the window opened, it must stay up
 default_config() ->
     #{
         window_ms => 30000,
@@ -59,9 +72,15 @@ default_config() ->
         probe_timeout_ms => 1000,
         max_abnormal_exits => 0,
         max_lost_ratio => 0.05,
-        max_error_reports => 0,
+        max_error_reports => infinity,
         connections => undefined,
-        health => undefined
+        health => undefined,
+        grace_ms => 2000,
+        health_failures => 3,
+        health_timeout_ms => 2000,
+        max_restarts => 5,
+        restart_window_ms => 10000,
+        app => undefined
     }.
 
 %% `gate.config` is an Erlang term file holding one proplist (written by
@@ -163,33 +182,62 @@ collect_probes(Ref, N, Timeout, Stuck) ->
 sample(L) -> lists:sublist(L, 5).
 
 %% Starts watching: monitors every pre-upgrade connection process and
-%% installs a logger handler counting error-level events. Must be called
-%% by the process that will call `run_window/2` (monitor messages go to
-%% the caller).
+%% installs a logger handler counting error-level events and recording
+%% supervisor restarts. Must be called by the process that will call
+%% `run_window/2` (monitor messages go to the caller).
 begin_window(Cfg, Pre, Mods) ->
     Pids = maps:get(connections, Pre),
     Monitors = maps:from_list([{erlang:monitor(process, P), P} || P <- Pids]),
     Counter = atomics:new(1, []),
+    Restarts = ets:new(gooey_gate_restarts, [duplicate_bag, public]),
     HandlerId = list_to_atom("gooey_gate_" ++ integer_to_list(erlang:unique_integer([positive]))),
-    ok = logger:add_handler(HandlerId, ?MODULE, #{config => #{counter => Counter}}),
+    ok = logger:add_handler(HandlerId, ?MODULE, #{config => #{counter => Counter, restarts => Restarts}}),
+    App = maps:get(app, Cfg),
     #{
         cfg => Cfg, pre_pids => Pids, pre_count => length(Pids), mods => Mods,
         monitors => Monitors, downs => [], handler => HandlerId, counter => Counter,
+        restarts => Restarts, health_fails => 0,
+        app_was_running => App =/= undefined andalso app_running(App),
         started => erlang:monotonic_time(millisecond)
     }.
 
-end_window(#{handler := Id, monitors := Monitors}) ->
+end_window(#{handler := Id, monitors := Monitors, restarts := Restarts}) ->
     logger:remove_handler(Id),
+    ets:delete(Restarts),
     lists:foreach(fun(Ref) -> erlang:demonitor(Ref, [flush]) end, maps:keys(Monitors)),
     ok.
 
-%% Logger handler callback - counts error-level events.
-log(#{level := Level}, #{config := #{counter := Counter}})
+%% ---------------------------------------------------------------------
+%% Crash-loop detection. A minimal supervisor-restart capture: this
+%% logger handler records every supervisor `child_terminated` report (a
+%% child died and is being restarted) and every supervisor that gave up
+%% (`reached_max_restart_intensity`), timestamped, for the window to
+%% rate. Deliberately self-contained so the separate "supervisor restart
+%% event capture" work can replace it with a shared source of the same
+%% events.
+%% ---------------------------------------------------------------------
+
+%% Logger handler callback - runs in the logging process, so it only
+%% counts and records; the window process does the judging.
+log(#{level := Level, msg := Msg}, #{config := #{counter := Counter, restarts := Restarts}})
   when Level =:= error; Level =:= critical; Level =:= alert; Level =:= emergency ->
     atomics:add(Counter, 1, 1),
+    Now = erlang:monotonic_time(millisecond),
+    case supervisor_event(Msg) of
+        none -> ok;
+        Event -> catch ets:insert(Restarts, {Event, Now})
+    end,
     ok;
 log(_Event, _Config) ->
     ok.
+
+supervisor_event({report, #{label := {supervisor, child_terminated}}}) -> restart;
+supervisor_event({report, #{label := {supervisor, shutdown}, report := Report}}) ->
+    case proplists:get_value(reason, Report) of
+        reached_max_restart_intensity -> {gave_up, proplists:get_value(supervisor, Report)};
+        _ -> none
+    end;
+supervisor_event(_) -> none.
 
 %% -> {healthy, Report} | {unhealthy, Reasons, Report}. Polls until the
 %% window elapses (returning early on the first failing poll), then does
@@ -205,14 +253,14 @@ run_window(W0, Window) ->
 
 loop(W, Deadline, Poll) ->
     W1 = drain_downs(W),
-    case health_once(W1, false) of
-        [] ->
+    case evaluate(W1) of
+        {[], W2} ->
             case erlang:monotonic_time(millisecond) >= Deadline of
-                true -> finish(W1);
-                false -> timer:sleep(Poll), loop(W1, Deadline, Poll)
+                true -> finish(W2);
+                false -> timer:sleep(Poll), loop(W2, Deadline, Poll)
             end;
-        Reasons ->
-            {unhealthy, Reasons, report(W1)}
+        {Reasons, W2} ->
+            {unhealthy, Reasons, report(W2)}
     end.
 
 finish(W = #{cfg := Cfg, pre_pids := Pids}) ->
@@ -253,7 +301,51 @@ drain_downs(W = #{monitors := Monitors, downs := Downs}) ->
     after 0 -> W
     end.
 
-%% One health evaluation against the *current* window state. -> [Reason]
+%% One poll of the window: every signal against the current state, with
+%% the consecutive-health-failure count carried forward. -> {[Reason], W}
+evaluate(W = #{cfg := Cfg, health_fails := Fails, started := Started}) ->
+    InGrace = erlang:monotonic_time(millisecond) < Started + maps:get(grace_ms, Cfg),
+    {HealthReasons, Fails1} =
+        case health_fun(Cfg) of
+            [] -> {[], 0};
+            _ when InGrace -> {[], 0};
+            Failure ->
+                N = Fails + 1,
+                case N >= maps:get(health_failures, Cfg) of
+                    true -> {[{health_failed_consecutively, N, Failure}], N};
+                    false -> {[], N}
+                end
+        end,
+    W1 = W#{health_fails := Fails1},
+    {lists:flatten([health_once(W1, false), app_stopped(W1), crash_loop(W1), HealthReasons]), W1}.
+
+app_stopped(#{app_was_running := false}) -> [];
+app_stopped(#{cfg := #{app := App}}) ->
+    case app_running(App) of
+        true -> [];
+        false -> [{app_stopped, App}]
+    end.
+
+app_running(App) -> lists:keymember(App, 1, application:which_applications()).
+
+%% A supervisor giving up is a crash loop outright; otherwise it takes
+%% `max_restarts` child restarts within the sliding `restart_window_ms`,
+%% not counting the grace period.
+crash_loop(#{cfg := Cfg, restarts := Restarts, started := Started}) ->
+    Now = erlang:monotonic_time(millisecond),
+    case [Sup || {{gave_up, Sup}, _} <- ets:tab2list(Restarts)] of
+        [Sup | _] -> [{crash_loop, {supervisor_gave_up, Sup}}];
+        [] ->
+            Since = max(Started + maps:get(grace_ms, Cfg), Now - maps:get(restart_window_ms, Cfg)),
+            Recent = length([T || {restart, T} <- ets:lookup(Restarts, restart), T >= Since]),
+            case Recent >= maps:get(max_restarts, Cfg) of
+                true -> [{crash_loop, {restarts, Recent, maps:get(restart_window_ms, Cfg)}}];
+                false -> []
+            end
+    end.
+
+%% The connection and log-volume signals against the current window
+%% state (the health function is `evaluate/1`'s). -> [Reason]
 health_once(W, _Final) ->
     #{cfg := Cfg, pre_count := PreCount, downs := Downs, counter := Counter, pre_pids := PrePids} = W,
     Abnormal = [D || {_P, R} = D <- Downs, abnormal(R)],
@@ -272,8 +364,7 @@ health_once(W, _Final) ->
         case Errors > maps:get(max_error_reports, Cfg) of
             true -> [{error_reports, Errors}];
             false -> []
-        end,
-        health_fun(Cfg)
+        end
     ]).
 
 abnormal(normal) -> false;
@@ -284,26 +375,46 @@ abnormal(_) -> true.
 sample_reasons(Abnormal) ->
     lists:usort([R || {_, R} <- lists:sublist(Abnormal, 5)]).
 
+%% Runs the app's health function in its own process: a hung app must
+%% fail the probe (after `health_timeout_ms`), never hang the gate.
 health_fun(Cfg) ->
     case maps:get(health, Cfg) of
         undefined -> [];
         {M, F} ->
-            try apply(M, F, []) of
-                ok -> [];
-                true -> [];
-                Other -> [{health_check_failed, Other}]
-            catch
-                Class:Reason -> [{health_check_crashed, {Class, Reason}}]
+            Self = self(),
+            Ref = make_ref(),
+            {Pid, MRef} = spawn_monitor(fun() ->
+                Self ! {Ref, try apply(M, F, []) catch Class:Reason -> {crashed, Class, Reason} end}
+            end),
+            Timeout = maps:get(health_timeout_ms, Cfg),
+            receive
+                {Ref, Result} ->
+                    erlang:demonitor(MRef, [flush]),
+                    case Result of
+                        ok -> [];
+                        true -> [];
+                        {crashed, Class, Reason} -> [{health_check_crashed, {Class, Reason}}];
+                        Other -> [{health_check_failed, Other}]
+                    end;
+                {'DOWN', MRef, process, Pid, Why} ->
+                    [{health_check_crashed, Why}]
+            after Timeout ->
+                exit(Pid, kill),
+                erlang:demonitor(MRef, [flush]),
+                receive {Ref, _} -> ok after 0 -> ok end,
+                [{health_check_timeout, Timeout}]
             end
     end.
 
-report(#{pre_count := PreCount, pre_pids := PrePids, downs := Downs, counter := Counter, started := Started}) ->
+report(#{pre_count := PreCount, pre_pids := PrePids, downs := Downs, counter := Counter,
+         restarts := Restarts, started := Started}) ->
     #{
         pre_count => PreCount,
         alive => length([P || P <- PrePids, is_process_alive(P)]),
         exits => length(Downs),
         abnormal_exits => length([D || {_, R} = D <- Downs, abnormal(R)]),
         error_reports => atomics:get(Counter, 1),
+        supervisor_restarts => length(ets:lookup(Restarts, restart)),
         elapsed_ms => erlang:monotonic_time(millisecond) - Started
     }.
 

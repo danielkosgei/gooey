@@ -424,14 +424,159 @@ boots an instance on the release it is on now, from that image. See
 - Cold-redeploy fallback is a callback; production wiring to
   `deploy_cold` is not done.
 
+## Automatic rollback
+
+A hot upgrade that breaks after it loads is rolled back without anyone
+stepping in. The mechanism is `release_handler`'s own: the relups carry
+down instructions (`appup.gleam`), the new release is installed but not
+made permanent until its soak window passes, and a rollback is
+`install_release(<previous>)`.
+
+### Who decides
+
+The node does. The guest agent watches the soak window next to the code
+it judges, so a partition between it and the control plane can't change
+the outcome. Within the window (`GateConfig`, 60s by default) it fails
+the upgrade on:
+
+- the release app leaving `application:which_applications()`;
+- a crash loop: `max_restarts` supervisor child restarts within
+  `restart_window_ms` (5 in 10s by default), or any supervisor giving up
+  (`reached_max_restart_intensity`). The gate's logger handler is a
+  minimal supervisor-restart capture, kept self-contained so the
+  "supervisor restart event capture" task can replace it;
+- `health_failures` consecutive failed health probes (3 by default).
+  Each probe runs in its own process and fails after `health_timeout_ms`,
+  so a hung app fails its probes instead of hanging the agent;
+- connection processes dying or disappearing, as before.
+
+Restarts and failed probes in the first `grace_ms` (2s) don't count: a
+restart burst while new code warms up isn't a crash loop. Counting any
+error-level log event is now opt-in (`max_error_reports: -1` by
+default), because one crash report on its own is too noisy.
+
+### What happens when it fails
+
+1. **In place.** The agent migrates the processes it manages back with
+   `code_change({down, OldVsn}, ...)` - in the *newer* code, before the
+   old code loads, which is OTP's own downgrade order - then
+   `install_release(<previous>)` does the same for supervised processes.
+   A short check confirms the node is healthy again: `ROLLEDBACK`.
+2. **OTP restarts the node.** If the install itself fails after the
+   relup's point of no return (a crash inside `code_change`),
+   `release_handler` restarts the node in place, on the release that is
+   still permanent. The agent reports this as a rollback. The app's
+   in-memory state is lost.
+3. **The node is restarted.** If the in-place rollback fails, the agent
+   answers `FAILED needs_restart` and stops its node. If the node went
+   away on its own (it halted), node-agent's relay reports `lost`.
+   - A `lost` connection isn't taken as a dead node on its own: the
+     control plane asks the guest's `STATUS` first. A node OTP restarted
+     in place answers that it is back on the old release.
+   - Only a VM that has actually stopped is restarted, with
+     `deploy.restart_instance`. That boots the instance's recorded
+     release, which is still the old one because the upgrade never
+     became permanent.
+4. **Cold redeploy.** If the restart fails too, the attempt is
+   `rollback_failed` and `Deps.on_needs_cold_redeploy` runs - the cold
+   redeploy of the previous release, and the alert.
+
+### Control plane (`hot_rollout.gleam`)
+
+A rollout is a `hot_deploys` row. It and each instance's attempt move
+through `upgrading -> soaking -> permanent (committed)` or
+`rolling_back -> rolled_back | rollback_failed`, with every step and
+every event persisted.
+
+- **Relay:** node-agent's relay is asynchronous. `POST
+  /vms/:id/hot-upgrade` returns 202 and `GET` on the same path returns
+  the events so far, so the soak window isn't capped by one HTTP call and
+  each phase is recorded as it happens.
+- **Resume:** `hot_rollout.continue` both starts and resumes a rollout.
+  `hot_upgrade.resume` runs it for every active rollout at startup.
+  - An attempt still in flight is followed through node-agent's session.
+  - If node-agent restarted and lost the session, the guest's own
+    `STATUS` says how the last upgrade ended; `in_progress` means the
+    node never finished and came back on its permanent release.
+- **Halting:** one instance at a time. The first that doesn't commit
+  halts the rollout, and every instance it already committed is rolled
+  back with `DOWNGRADE` (`POST /vms/:id/hot-downgrade`).
+- **Deploy lock:** a partial unique index allows one active rollout per
+  placement. Two quick cycles over the same processes could leave them
+  on code the next load purges.
+- **No flapping:** no new rollout for `rollback_cooldown_seconds` after
+  a rollback. A release that rolled back isn't tried again unless
+  `deploy_hot` is called with `force: True`.
+- **Old releases stay:** the agent never calls `remove_release`, so the
+  old release's files exist for as long as a rollback might need them.
+
+### What a rollback can't undo
+
+Only in-VM code and process state go back. Database migrations, files the
+new code wrote, and messages already sent to other nodes stay changed.
+`docs/hot-upgrade-app-authors.md` spells this out for app authors.
+
+### Verified
+
+- `hot_upgrade_rollback_test` runs a real OTP application with a counter
+  in a `gen_server` (`test-fixtures/rollback_app`) against the real
+  agent, one broken v2 per scenario: crash in `code_change`, crash loop,
+  unhealthy, hang, halt.
+  - Every one ends with 1.0.0 permanent, the health check passing and
+    recovery within the time bound.
+  - The counter survives wherever the node itself didn't restart.
+  - A healthy v2 commits, a concurrent upgrade is refused, a repeated one
+    is a no-op, and a committed one downgrades on request.
+- `hot_rollout_test` covers the state machine against a scripted
+  node-agent: commit, node rollback, lost node restarted, failed restart
+  alerting, multi-node halt with revert, resume from node-agent and from
+  the guest, the lock, and the start policy.
+- On a real Firecracker VM, `node-agent-bare-metal.yml` with
+  `checks=rollback` applies every broken v2, and then the healthy one,
+  to one VM through node-agent's API. First passing run (2026-09-24, run
+  35988669561):
+  - unhealthy, crash loop and hang were rolled back in 2-6 s with the
+    counter intact;
+  - the crash in `code_change` restarted the node in place on v1 in
+    under a second;
+  - the halted node came back on v1 after a VM restart;
+  - the healthy v2 was committed.
+
+### Bugs this found
+
+- **Rollback to a real OTP application failed:** there was no
+  `releases/<previous>/start.boot`. The agent now writes one when it
+  bootstraps `release_handler`.
+- **A crash in `code_change` was reported as "install refused":**
+  `release_handler` was in fact restarting the node.
+- **A node that restarts in place can beat its own reply:** on the
+  1-vCPU VM, OTP's restart after a crash in `code_change` killed the
+  agent before it sent its verdict. Two fixes:
+  - The agent now replies the moment it sees the restart, before
+    touching the file system (the file server goes down with the node).
+  - A lost connection is checked against the guest's `STATUS` before any
+    restart. Restarting here would have hit a VM that was still running
+    and raised a false `rollback_failed` alert.
+- **The two down-migration paths disagreed:** processes the agent
+  migrated itself ran `code_change({down, _})` in the older code, while
+  `release_handler` runs it in the newer code. Both now use OTP's order,
+  and the fixtures and app-author guide follow it.
+
+### Not done
+
+- **Nothing calls it yet.** `deploy_hot`, `resume` and the
+  `restart_instance` / `on_needs_cold_redeploy` callbacks have no
+  production caller (the API layer is still a placeholder).
+- **No distributed Erlang link.** The brief's `net_kernel:monitor_nodes`
+  signal is covered by node-agent's view instead: the relay reports
+  `lost`, and the VM status says stopped. The control plane doesn't hold
+  that link to tenant nodes.
+
 ## Deliberately out of scope (this task's, not this module's job)
 
-- **Fleet-level rollback/retry** - single-node rollback now exists (see
-  "Connection-draining safeguards" above), but retrying a failed
-  instance, or rolling back instances that already succeeded because a
-  later one failed, is still the separate "automatic rollback" policy
-  task. That task becomes policy and configuration on top of this
-  mechanism.
+- **Automatic retry** - a rollout that rolled back is never retried on
+  its own (see "Automatic rollback" above); retrying is a deliberate
+  `deploy_hot(..., force: True)`.
 - **Rollout ordering across a multi-node fleet** - `deploy_hot` upgrades
   every matching instance in one pass, sequentially, in whatever order
   `instances.list_for_placement` returns them. No canary/staged-rollout
@@ -448,7 +593,14 @@ boots an instance on the release it is on now, from that image. See
   (`deploy_hot`), staging (`stage_guest_agent`), and packaging
   (`package_upgrade`).
 - `priv/guest_agent/gooey_upgrade_gate.erl` - pre-flight, migration
-  and health-gate logic.
+  and health-gate (soak window) logic.
+- `src/control_plane/hot_rollout.gleam` - the rollout state machine;
+  `persistence/hot_deploys.gleam` - its rows.
+- `node-agent/src/upgrade_sessions.rs` - the asynchronous relay.
+- `test/control_plane/hot_upgrade_rollback_test.gleam`,
+  `test/control_plane/hot_rollout_test.gleam`,
+  `node-agent/verify-hot-upgrade-rollback.sh` - automatic rollback, on a
+  real node, against a scripted node-agent, and on a real VM.
 - `src/control_plane/persistence/hot_upgrade_events.gleam` - per-attempt
   event log.
 - `src/control_plane/hot_upgrade_ffi.erl` - the one extra FFI call this

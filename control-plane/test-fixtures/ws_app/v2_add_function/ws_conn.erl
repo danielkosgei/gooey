@@ -8,7 +8,6 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TAG, <<"v2">>).
--define(STATE_SIZE, 5).
 -record(state, {vsn = 1, sock, count = 0, buf = <<>>}).
 
 start_link(Sock) -> gen_server:start_link(?MODULE, Sock, []).
@@ -41,12 +40,8 @@ handle_info(_Other, S) -> {noreply, S}.
 
 terminate(_Reason, _S) -> ok.
 
-code_change({down, _}, S, _Extra) -> {ok, truncate(S)};
-code_change(_Old, S, _Extra) -> {ok, S}.
-
-truncate(S) when tuple_size(S) > ?STATE_SIZE ->
-    setelement(2, list_to_tuple(lists:sublist(tuple_to_list(S), ?STATE_SIZE)), 1);
-truncate(S) -> S.
+%% Same state shape as v1, both ways.
+code_change(_Vsn, S, _Extra) -> {ok, S}.
 
 drain(Bin, S) ->
     case ws_frame:decode(Bin) of

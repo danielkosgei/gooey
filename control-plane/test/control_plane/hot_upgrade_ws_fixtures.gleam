@@ -10,7 +10,7 @@ import control_plane/hot_upgrade
 import control_plane/hotupgrade
 import filepath
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import simplifile
 
@@ -23,24 +23,45 @@ pub const app = "wsapp"
 /// Builds a shipment at `dir` (`<dir>/wsapp/ebin`) from `common/` with each
 /// fixture directory in `overrides` layered on top, in order - later wins.
 pub fn build_release(dir: String, vsn: String, overrides: List(String)) -> Nil {
+  build_app(dir, app, vsn, fixtures, overrides, None)
+}
+
+/// Builds a shipment at `dir` (`<dir>/<app_name>/ebin`) for any fixture
+/// under `fixture_root`: `common/` plus `overrides` layered on top.
+/// `start_module` makes it a real OTP application (`{mod, {M, []}}`),
+/// started with `application:ensure_all_started/1`.
+pub fn build_app(
+  dir: String,
+  app_name: String,
+  vsn: String,
+  fixture_root: String,
+  overrides: List(String),
+  start_module: Option(String),
+) -> Nil {
   let src = dir <> "/src"
-  let ebin = dir <> "/" <> app <> "/ebin"
+  let ebin = dir <> "/" <> app_name <> "/ebin"
   let assert Ok(Nil) = simplifile.create_directory_all(src)
   let assert Ok(Nil) = simplifile.create_directory_all(ebin)
-  copy_erl_files(filepath.join(fixtures, "common"), src)
+  copy_erl_files(filepath.join(fixture_root, "common"), src)
   list.each(overrides, fn(name) {
-    copy_erl_files(filepath.join(fixtures, name), src)
+    copy_erl_files(filepath.join(fixture_root, name), src)
   })
   let modules = compile_all(ebin, src)
-  let app_file =
-    "{application, "
-    <> app
-    <> ", [\n  {description, \"\"},\n  {vsn, \""
-    <> vsn
-    <> "\"},\n  {applications, [kernel, stdlib]},\n  {modules, ["
-    <> string.join(modules, ", ")
-    <> "]},\n  {registered, []}\n]}.\n"
-  let assert Ok(Nil) = simplifile.write(ebin <> "/" <> app <> ".app", app_file)
+  let mod = case start_module {
+    Some(module) -> "  {mod, {" <> module <> ", []}},
+"
+    None -> ""
+  }
+  let app_file = "{application, " <> app_name <> ", [
+  {description, \"\"},
+  {vsn, \"" <> vsn <> "\"},
+  {applications, [kernel, stdlib]},
+" <> mod <> "  {modules, [" <> string.join(modules, ", ") <> "]},
+  {registered, []}
+]}.
+"
+  let assert Ok(Nil) =
+    simplifile.write(ebin <> "/" <> app_name <> ".app", app_file)
   Nil
 }
 
@@ -86,6 +107,8 @@ pub fn gate(window_ms: Int) -> hot_upgrade.GateConfig {
     max_lost_ratio: 0.0,
     connections: Some(#("ws_health", "connections")),
     health: Some(#("ws_health", "check")),
+    // Test windows are shorter than the production grace period.
+    grace_ms: 0,
   )
 }
 
@@ -98,16 +121,35 @@ pub fn package(
   gate: hot_upgrade.GateConfig,
   work_dir: String,
 ) -> String {
+  package_app(app, from_dir, to_dir, new_vsn, gate, work_dir)
+}
+
+/// `package` for any release app.
+pub fn package_app(
+  release_app: String,
+  from_dir: String,
+  to_dir: String,
+  new_vsn: String,
+  gate: hot_upgrade.GateConfig,
+  work_dir: String,
+) -> String {
   let assert Ok(report) =
     hotupgrade.diff_releases(
       old_shipment_dir: from_dir,
       new_shipment_dir: to_dir,
-      release_app: app,
+      release_app:,
       work_dir:,
     )
   assert report.verdict == hotupgrade.Upgradable
   let tar = work_dir <> ".tar.gz"
   let assert Ok(Nil) =
-    hot_upgrade.package_upgrade(report, work_dir, app, new_vsn, gate, tar)
+    hot_upgrade.package_upgrade(
+      report,
+      work_dir,
+      release_app,
+      new_vsn,
+      gate,
+      tar,
+    )
   tar
 }

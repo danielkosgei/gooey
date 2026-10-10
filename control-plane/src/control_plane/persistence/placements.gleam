@@ -74,6 +74,25 @@ fn from_upsert_row(row: sql.UpsertPlacementRow) -> Placement {
   )
 }
 
+pub fn get_by_id(
+  db: pog.Connection,
+  id: PlacementId,
+) -> Result(Placement, PersistenceError) {
+  case sql.get_placement_by_id(db, id.uuid) {
+    Ok(pog.Returned(_, [row])) ->
+      Ok(Placement(
+        PlacementId(row.id),
+        ids.ApplicationId(row.app_id),
+        ids.RegionId(row.region_id),
+        ids.ReleaseId(row.desired_release_id),
+        row.desired_replica_count,
+      ))
+    Ok(pog.Returned(_, [])) -> Error(error.NotFound)
+    Ok(_) -> Error(error.Other("expected at most one row"))
+    Error(err) -> Error(error.from_query_error(err))
+  }
+}
+
 fn from_get_row(row: sql.GetPlacementForAppRegionRow) -> Placement {
   Placement(
     PlacementId(row.id),

@@ -8,10 +8,11 @@
 %% `{packet, line}`-framed replies to a single request, so one function
 %% serves both.
 -module(hot_upgrade_test_ffi).
--export([spawn_guest/4, stop_guest/1, tcp_request/3, upgrade_async/2, upgrade_await/2]).
+-export([spawn_guest/4, stop_guest/1, tcp_request/3, upgrade_async/2, upgrade_await/2, permanent_release/1]).
 
 %% Sends a hot-upgrade request and collects every EVENT line up to and
-%% including the final OK/ROLLEDBACK/FAILED line. Runs in its own
+%% including the final OK/ROLLEDBACK/FAILED line (or `LOST <reason>` if
+%% the connection drops first). Runs in its own
 %% process so a test can act (e.g. send traffic) while it is in flight.
 upgrade_async(TcpPort, RequestBytes) ->
     Self = self(),
@@ -40,7 +41,9 @@ collect_lines(Sock, Acc) ->
                 <<"EVENT ", _/binary>> -> collect_lines(Sock, [Trimmed | Acc]);
                 _ -> {ok, lists:reverse([Trimmed | Acc])}
             end;
-        {error, Reason} -> {error, format_reason(Reason)}
+        %% The node went away mid-upgrade (e.g. it halted): keep what it
+        %% reported, ending in a synthetic `LOST <reason>` line.
+        {error, Reason} -> {ok, lists:reverse([<<"LOST ", (format_reason(Reason))/binary>> | Acc])}
     end.
 
 spawn_guest(Cmd, Args, Cwd, Env) ->
@@ -117,3 +120,16 @@ recv_until_final(Sock, TimeoutMs, Acc) ->
 
 format_reason(Reason) ->
     unicode:characters_to_binary(io_lib:format("~p", [Reason])).
+
+%% The release `release_handler` would boot, read straight from its
+%% RELEASES file on disk (`{release, Name, Vsn, Erts, Libs, Status}`
+%% records) - what survives the node itself going away.
+permanent_release(Path) ->
+    case file:consult(unicode:characters_to_list(Path)) of
+        {ok, [Releases]} ->
+            case [V || {release, _, V, _, _, permanent} <- Releases] of
+                [Vsn] -> {ok, unicode:characters_to_binary(Vsn)};
+                _ -> {error, <<"no permanent release">>}
+            end;
+        {error, Reason} -> {error, format_reason(Reason)}
+    end.

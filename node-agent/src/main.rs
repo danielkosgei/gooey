@@ -10,6 +10,7 @@ mod http;
 mod image_cache;
 mod network;
 mod process;
+mod upgrade_sessions;
 mod vm_manager;
 mod vm_rootfs;
 

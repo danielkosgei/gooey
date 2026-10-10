@@ -27,8 +27,19 @@
 //! <- EVENT <phase> <detail>\n   (zero or more, as the upgrade progresses)
 //! <- OK <new_vsn>\n             (health gate passed, made permanent) or
 //! <- ROLLEDBACK <reasons>\n     (health gate failed, previous release restored) or
-//! <- FAILED <reason>\n          (refused, or needs a cold redeploy)
+//! <- FAILED <reason>\n          (refused, or needs a restart/cold redeploy)
+//!
+//! -> DOWNGRADE <release_name> <current_vsn> <target_vsn>\n
+//! <- the same EVENT stream and final line (`OK <target_vsn>` on success)
+//!
+//! -> STATUS\n
+//! <- STATUS current=<vsn> permanent=<vsn> busy=<bool> last=<vsn>:<outcome>\n
 //! ```
+//!
+//! A connection that closes before the final line means the guest went
+//! away mid-upgrade (e.g. the node halted) - `UpgradeError::ConnectionLost`,
+//! which the control plane handles by checking the VM and, if needed,
+//! restarting it on the release that is still permanent.
 //!
 //! One request, one event stream ending in a final line, connection
 //! closed - matching `http.rs`'s own "no keep-alive" simplicity, and
@@ -47,9 +58,11 @@ pub enum UpgradeError {
     Io(io::Error),
     /// The guest replied with something that isn't a stream of
     /// `EVENT ...` lines ending in `OK`/`ROLLEDBACK`/`FAILED` at all - a
-    /// protocol mismatch (or a connection closed before the final
-    /// line), not a `release_handler` outcome.
+    /// protocol mismatch, not a `release_handler` outcome.
     MalformedReply(String),
+    /// The guest closed or reset the connection before its final line -
+    /// the node went away mid-upgrade.
+    ConnectionLost(String),
 }
 
 impl fmt::Display for UpgradeError {
@@ -59,13 +72,22 @@ impl fmt::Display for UpgradeError {
             UpgradeError::MalformedReply(line) => {
                 write!(f, "guest agent sent an unrecognised reply: {line}")
             }
+            UpgradeError::ConnectionLost(why) => {
+                write!(f, "guest agent connection lost before a final reply: {why}")
+            }
         }
     }
 }
 
 impl From<io::Error> for UpgradeError {
     fn from(e: io::Error) -> Self {
-        UpgradeError::Io(e)
+        match e.kind() {
+            io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof => UpgradeError::ConnectionLost(e.to_string()),
+            _ => UpgradeError::Io(e),
+        }
     }
 }
 
@@ -108,20 +130,17 @@ pub struct UpgradeReport {
 /// its own; the guest agent's own `{packet, line}` framing on its side
 /// is what actually delimits the header from the raw bytes that
 /// follow), then reads lines until the guest's final `OK`/`ROLLEDBACK`/
-/// `FAILED` line. `timeout` is per read, not per upgrade: the guest
-/// emits an event at every phase, so a healthy upgrade never sits
-/// silent for longer than one phase (the health window included, which
-/// the guest bounds itself).
+/// `FAILED` line, handing each `EVENT` to `on_event` as it arrives.
+/// `timeout` is per read, not per upgrade: the guest emits an event at
+/// every phase, so it only has to outlast the longest silent phase (the
+/// soak window).
 pub fn send_upgrade(
     guest_ip: &str,
     port: u16,
     request: &UpgradeRequest,
     timeout: Duration,
+    on_event: &mut dyn FnMut(&str),
 ) -> Result<UpgradeReport, UpgradeError> {
-    let mut stream = TcpStream::connect((guest_ip, port))?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
     let header = format!(
         "HOTUPGRADE {} {} {} {}\n",
         request.release_name,
@@ -129,13 +148,51 @@ pub fn send_upgrade(
         request.new_vsn,
         request.package.len()
     );
+    exchange(guest_ip, port, &header, request.package, timeout, on_event)
+}
+
+/// Rolls a release that was already made permanent back to `target_vsn`
+/// (see the module doc comment). Same reply stream as `send_upgrade`.
+pub fn send_downgrade(
+    guest_ip: &str,
+    port: u16,
+    release_name: &str,
+    current_vsn: &str,
+    target_vsn: &str,
+    timeout: Duration,
+    on_event: &mut dyn FnMut(&str),
+) -> Result<UpgradeReport, UpgradeError> {
+    let header = format!("DOWNGRADE {release_name} {current_vsn} {target_vsn}\n");
+    exchange(guest_ip, port, &header, &[], timeout, on_event)
+}
+
+fn exchange(
+    guest_ip: &str,
+    port: u16,
+    header: &str,
+    body: &[u8],
+    timeout: Duration,
+    on_event: &mut dyn FnMut(&str),
+) -> Result<UpgradeReport, UpgradeError> {
+    let mut stream = TcpStream::connect((guest_ip, port))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     stream.write_all(header.as_bytes())?;
-    stream.write_all(request.package)?;
+    stream.write_all(body)?;
 
     let mut events = Vec::new();
     loop {
-        let line = read_line(&mut stream)?;
+        let line = match read_line(&mut stream)? {
+            Some(line) => line,
+            None => {
+                return Err(UpgradeError::ConnectionLost(format!(
+                    "closed after {} event(s)",
+                    events.len()
+                )));
+            }
+        };
         if let Some(event) = line.strip_prefix("EVENT ") {
+            on_event(event);
             events.push(event.to_string());
             continue;
         }
@@ -143,11 +200,51 @@ pub fn send_upgrade(
     }
 }
 
-fn read_line(stream: &mut TcpStream) -> io::Result<String> {
+/// What `STATUS` reports - see the module doc comment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GuestStatus {
+    pub current: String,
+    pub permanent: String,
+    pub busy: bool,
+    pub last: String,
+}
+
+pub fn query_status(guest_ip: &str, port: u16, timeout: Duration) -> Result<GuestStatus, UpgradeError> {
+    let mut stream = TcpStream::connect((guest_ip, port))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(b"STATUS\n")?;
+    let line = read_line(&mut stream)?
+        .ok_or_else(|| UpgradeError::ConnectionLost("closed before STATUS reply".to_string()))?;
+    parse_status(&line)
+}
+
+fn parse_status(line: &str) -> Result<GuestStatus, UpgradeError> {
+    let fields = line
+        .strip_prefix("STATUS ")
+        .ok_or_else(|| UpgradeError::MalformedReply(line.to_string()))?;
+    let field = |name: &str| {
+        fields
+            .split(' ')
+            .find_map(|kv| kv.strip_prefix(&format!("{name}=")))
+            .map(str::to_string)
+            .ok_or_else(|| UpgradeError::MalformedReply(line.to_string()))
+    };
+    Ok(GuestStatus {
+        current: field("current")?,
+        permanent: field("permanent")?,
+        busy: field("busy")? == "true",
+        last: field("last")?,
+    })
+}
+
+/// `None` when the peer closed the connection before sending anything
+/// more.
+fn read_line(stream: &mut TcpStream) -> io::Result<Option<String>> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {
         match stream.read(&mut byte) {
+            Ok(0) if bytes.is_empty() => return Ok(None),
             Ok(0) => break,
             Ok(_) => {
                 if byte[0] == b'\n' {
@@ -158,7 +255,7 @@ fn read_line(stream: &mut TcpStream) -> io::Result<String> {
             Err(e) => return Err(e),
         }
     }
-    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+    Ok(Some(String::from_utf8_lossy(&bytes).trim().to_string()))
 }
 
 fn parse_final(events: Vec<String>, line: &str) -> Result<UpgradeReport, UpgradeError> {
@@ -248,7 +345,7 @@ mod tests {
             new_vsn: "1.0.1".to_string(),
             package: b"fake-tar-bytes",
         };
-        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5));
+        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5), &mut |_| {});
         let report = result.unwrap();
         assert_eq!(report.outcome, Outcome::Permanent);
         assert!(report.events.is_empty());
@@ -270,7 +367,7 @@ mod tests {
             new_vsn: "1.0.1".to_string(),
             package: b"x",
         };
-        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5));
+        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5), &mut |_| {});
         let report = result.unwrap();
         assert_eq!(
             report.outcome,
@@ -293,7 +390,13 @@ mod tests {
             new_vsn: "1.0.1".to_string(),
             package: b"x",
         };
-        let report = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5)).unwrap();
+        let mut seen = Vec::new();
+        let report = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5), &mut |e| {
+            seen.push(e.to_string())
+        })
+        .unwrap();
+        // Handed over one by one as they arrive, as well as collected.
+        assert_eq!(seen, report.events);
         assert_eq!(
             report.events,
             vec![
@@ -319,7 +422,7 @@ mod tests {
             new_vsn: "1.0.1".to_string(),
             package: b"x",
         };
-        let result = send_upgrade("127.0.0.1", 0, &request, Duration::from_secs(2));
+        let result = send_upgrade("127.0.0.1", 0, &request, Duration::from_secs(2), &mut |_| {});
         assert!(matches!(result, Err(UpgradeError::Io(_))));
     }
 
@@ -334,8 +437,69 @@ mod tests {
             new_vsn: "1.0.1".to_string(),
             package: b"x",
         };
-        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5));
+        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5), &mut |_| {});
         assert!(matches!(result, Err(UpgradeError::MalformedReply(_))));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_final_line_is_lost_not_malformed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // The node halts after the install: events, then the socket closes.
+        let (port, handle) = respond(listener, "EVENT installed ms=6
+EVENT soaking window_ms=60000
+");
+
+        let request = UpgradeRequest {
+            release_name: "myapp",
+            current_vsn: "1.0.0",
+            new_vsn: "1.0.1".to_string(),
+            package: b"x",
+        };
+        let mut seen = Vec::new();
+        let result = send_upgrade("127.0.0.1", port, &request, Duration::from_secs(5), &mut |e| {
+            seen.push(e.to_string())
+        });
+        assert!(matches!(result, Err(UpgradeError::ConnectionLost(_))));
+        assert_eq!(seen, vec!["installed ms=6", "soaking window_ms=60000"]);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_downgrade_sends_its_own_request_and_reads_the_same_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, handle) = respond(listener, "EVENT downgrade_started from=1.0.1 to=1.0.0
+OK 1.0.0
+");
+
+        let report = send_downgrade("127.0.0.1", port, "myapp", "1.0.1", "1.0.0", Duration::from_secs(5), &mut |_| {})
+            .unwrap();
+        assert_eq!(report.outcome, Outcome::Permanent);
+        assert_eq!(report.events, vec!["downgrade_started from=1.0.1 to=1.0.0"]);
+        assert_eq!(handle.join().unwrap(), "DOWNGRADE myapp 1.0.1 1.0.0
+");
+    }
+
+    #[test]
+    fn status_is_parsed_into_its_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, handle) = respond(
+            listener,
+            "STATUS current=1.0.0 permanent=1.0.0 busy=false last=1.0.1:rolled_back
+",
+        );
+
+        let status = query_status("127.0.0.1", port, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            status,
+            GuestStatus {
+                current: "1.0.0".to_string(),
+                permanent: "1.0.0".to_string(),
+                busy: false,
+                last: "1.0.1:rolled_back".to_string(),
+            }
+        );
+        assert_eq!(handle.join().unwrap(), "STATUS
+");
     }
 }

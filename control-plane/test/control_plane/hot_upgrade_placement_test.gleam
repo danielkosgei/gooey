@@ -1,11 +1,11 @@
-//// `hot_upgrade.advance_placement`: the placement's desired release only
+//// `hot_rollout.advance_placement`: the placement's desired release only
 //// moves to the upgraded release once no running instance is left on the
 //// old one - so a restart or scale-up (which start instances at the
 //// placement's desired release) never boots code older than what the
 //// instances were upgraded to, and a partially failed hot deploy leaves
 //// the placement where a retry will find the instances still to upgrade.
 
-import control_plane/hot_upgrade
+import control_plane/hot_rollout
 import control_plane/persistence/fixtures
 import control_plane/persistence/instances
 import control_plane/persistence/nodes
@@ -29,7 +29,7 @@ pub fn the_placement_moves_only_once_every_instance_is_upgraded_test() {
   // One instance upgraded, one rolled back: the placement stays put.
   let assert Ok(_) = instances.update_release(db, first.id, new_release.id)
   let assert Ok(False) =
-    hot_upgrade.advance_placement(db, placement, old_release.id, new_release.id)
+    hot_rollout.advance_placement(db, placement, old_release.id, new_release.id)
   let assert Ok(unchanged) =
     placements.get_for_app_region(db, app.id, region.id)
   assert unchanged.desired_release_id == old_release.id
@@ -37,7 +37,7 @@ pub fn the_placement_moves_only_once_every_instance_is_upgraded_test() {
   // The retry upgrades the other one: now it moves, replica count kept.
   let assert Ok(_) = instances.update_release(db, second.id, new_release.id)
   let assert Ok(True) =
-    hot_upgrade.advance_placement(db, placement, old_release.id, new_release.id)
+    hot_rollout.advance_placement(db, placement, old_release.id, new_release.id)
   let assert Ok(advanced) = placements.get_for_app_region(db, app.id, region.id)
   assert advanced.desired_release_id == new_release.id
   assert advanced.desired_replica_count == 2
@@ -59,7 +59,7 @@ pub fn instances_that_are_not_running_do_not_hold_the_placement_back_test() {
     instances.update_status(db, draining.id, instances.Draining)
 
   let assert Ok(True) =
-    hot_upgrade.advance_placement(db, placement, old_release.id, new_release.id)
+    hot_rollout.advance_placement(db, placement, old_release.id, new_release.id)
   Nil
 }
 
