@@ -3,6 +3,8 @@
 
 import control_plane/api
 import control_plane/build
+import control_plane/certs
+import control_plane/certs/scheduler as cert_scheduler
 import control_plane/clustering
 import control_plane/persistence/db
 import control_plane/scheduling
@@ -18,13 +20,18 @@ import pog
 /// connections being up to do its own job. Revisit (e.g. `RestForOne`)
 /// once that stops being true.
 ///
-/// `db_pool_name` and `clustering_names` must be created once at startup
+/// `certs` (HTTPS for app domains) only joins when it is configured -
+/// see `certs.add_to`.
+///
+/// `db_pool_name`, `clustering_names` and `cert_scheduler_name` must be
+/// created once at startup
 /// with `process.new_name` (see `gooey.main`) and passed in rather than
 /// generated here, since a supervisor can restart this tree and
 /// `process.new_name` must not be called dynamically.
 pub fn start(
   db_pool_name: process.Name(pog.Message),
   clustering_names: clustering.Names,
+  cert_scheduler_name: process.Name(cert_scheduler.Message),
 ) -> actor.StartResult(Supervisor) {
   supervisor.new(supervisor.OneForOne)
   |> supervisor.add(db.supervised(db_pool_name))
@@ -32,5 +39,6 @@ pub fn start(
   |> supervisor.add(scheduling.supervised())
   |> supervisor.add(build.supervised())
   |> supervisor.add(api.supervised())
+  |> certs.add_to(db_pool_name, cert_scheduler_name)
   |> supervisor.start
 }

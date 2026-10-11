@@ -12,6 +12,8 @@ pub fn main() -> Nil {
       node_factory: process.new_name("control_plane_node_factory"),
       manager: process.new_name("control_plane_cluster_manager"),
     )
-  let assert Ok(_started) = supervisor.start(db_pool_name, clustering_names)
+  let cert_scheduler_name = process.new_name("control_plane_cert_scheduler")
+  let assert Ok(_started) =
+    supervisor.start(db_pool_name, clustering_names, cert_scheduler_name)
   process.sleep_forever()
 }

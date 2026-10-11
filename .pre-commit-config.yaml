@@ -37,18 +37,11 @@ repos:
         files: ^control-plane/.*\.gleam$
         pass_filenames: false
 
-      - id: cargo-fmt-edge-proxy
-        name: cargo fmt --check (edge-proxy)
+      - id: gleam-format-edge-proxy
+        name: gleam format --check (edge-proxy)
         language: system
-        entry: cargo fmt --manifest-path edge-proxy/Cargo.toml -- --check
-        files: ^edge-proxy/.*\.rs$
-        pass_filenames: false
-
-      - id: cargo-clippy-edge-proxy
-        name: cargo clippy (edge-proxy)
-        language: system
-        entry: cargo clippy --manifest-path edge-proxy/Cargo.toml --all-targets -- -D warnings
-        files: ^edge-proxy/.*\.rs$
+        entry: bash -c 'cd edge-proxy && gleam format --check src test'
+        files: ^edge-proxy/.*\.gleam$
         pass_filenames: false
 
       - id: cargo-fmt-node-agent

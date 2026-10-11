@@ -44,7 +44,7 @@ towards staying merged for now.
                              ▼
                       ┌──────────────┐
                       │  edge-proxy   │  (terminates public traffic)
-                      │    (Rust)     │
+                      │  (Gleam/OTP)  │
                       └──────────────┘
 ```
 
@@ -53,7 +53,7 @@ towards staying merged for now.
 | Component | Directory | Language | Status | What it does |
 |---|---|---|---|---|
 | Control plane | [`control-plane/`](control-plane/) | Gleam/OTP | In progress | Org/project/app/deploy data model + Postgres persistence layer, distributed-Erlang clustering, Gleam project ingestion (safe tar extraction, `gleam.toml` parsing/validation), and erlang-shipment build orchestration (sandboxed builds, S3-compatible artifact storage) are implemented; the scheduler and API are still placeholders. See its [README](control-plane/README.md). |
-| Edge proxy | [`edge-proxy/`](edge-proxy/) | Rust | Placeholder | Terminates public traffic, routes to the right app/node. |
+| Edge proxy | [`edge-proxy/`](edge-proxy/) | Gleam/OTP | In progress | Terminates TLS for app domains (certificate per SNI name, obtained and renewed over ACME by the control plane and pushed to the edges), answers ACME HTTP-01 challenges, redirects HTTP to HTTPS, and forwards each request to one running instance of the app. Real routing (keep-alive, load balancing) is still to come. See [`control-plane/docs/edge-tls.md`](control-plane/docs/edge-tls.md). |
 | Node agent | [`node-agent/`](node-agent/) | Rust | In progress | Firecracker microVM lifecycle (boot/stop/monitor, image cache, tap networking) is implemented; receiving placement decisions from the control plane isn't wired up yet (exposes its own HTTP API for that instead of distributed Erlang - see [its docs](node-agent/docs/design.md)). Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
 | Image pipeline | [`image-pipeline/`](image-pipeline/) | Rust + shell/Docker | In progress | Builds the minimal kernel + rootfs image node-agent boots every Firecracker microVM from (init process, reproducible kernel/rootfs builds, size/boot-time verification). See [its docs](image-pipeline/docs/design.md). |
@@ -75,7 +75,8 @@ in `node-agent/` once that's built. See its own README and
 
 - [Gleam](https://gleam.run/getting-started/installing/) 1.18.x and Erlang/OTP (for `control-plane/`)
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose (runs `control-plane/`'s Postgres for local dev/tests)
-- [Rust](https://www.rust-lang.org/tools/install) via `rustup` (for `edge-proxy/`, `node-agent/`, `cli/`)
+- [Rust](https://www.rust-lang.org/tools/install) via `rustup` (for `node-agent/`, `cli/`)
+- [Go](https://go.dev/dl/) 1.24+, Linux only (installs Pebble for `control-plane/`'s certificate tests - see [`control-plane/docs/edge-tls.md`](control-plane/docs/edge-tls.md#testing))
 - [pre-commit](https://pre-commit.com/#install) (for the shared git hooks below)
 
 ## Quickstart
@@ -111,7 +112,18 @@ gleam run                # run the app
 gleam format --check src test  # check formatting (gleam format to fix)
 ```
 
-### edge-proxy, node-agent, cli (Rust)
+### edge-proxy (Gleam)
+
+Needs nothing running - its tests use real sockets on ephemeral ports.
+
+```sh
+cd edge-proxy
+gleam build
+gleam test
+gleam format --check src test
+```
+
+### node-agent, cli (Rust)
 
 Same commands for each, run from that component's directory:
 
@@ -139,6 +151,7 @@ Not yet built — see [`web/README.md`](web/README.md).
   or `edge-proxy/`'s checks. Run `pre-commit install` once per clone, or
   `pre-commit run --all-files` to check everything on demand.
 - **CI**: each component gets its own path-scoped workflow under
-  `.github/workflows/` (`control-plane.yml` and `image-pipeline.yml` exist
-  so far, since those are the components with real CI needs yet). Wiring
+  `.github/workflows/` (`control-plane.yml`, `edge-proxy.yml` and
+  `image-pipeline.yml` exist so far, since those are the components with
+  real CI needs yet). Wiring
   up the rest, and any cross-repo CI concerns, is tracked separately.

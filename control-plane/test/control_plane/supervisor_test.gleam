@@ -10,6 +10,11 @@ pub fn starts_test() {
       node_factory: process.new_name("supervisor_test_node_factory"),
       manager: process.new_name("supervisor_test_cluster_manager"),
     )
-  let assert Ok(started) = supervisor.start(db_pool_name, clustering_names)
+  let assert Ok(started) =
+    supervisor.start(
+      db_pool_name,
+      clustering_names,
+      process.new_name("supervisor_test_cert_scheduler"),
+    )
   process.send_exit(started.pid)
 }

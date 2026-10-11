@@ -10,6 +10,235 @@ import gleam/time/timestamp.{type Timestamp}
 import pog
 import youid/uuid.{type Uuid}
 
+/// A row you get from running the `acquire_domain_lease` query
+/// defined in `./src/control_plane/persistence/sql/acquire_domain_lease.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type AcquireDomainLeaseRow {
+  AcquireDomainLeaseRow(domain: String)
+}
+
+/// Takes the issuance lease for one domain if nobody else holds a live one
+/// (or this owner already does): at most one issuer per domain across all
+/// control-plane nodes. No row back = someone else holds it.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn acquire_domain_lease(
+  db: pog.Connection,
+  domain: String,
+  arg_2: String,
+  arg_3: Float,
+) -> Result(pog.Returned(AcquireDomainLeaseRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    decode.success(AcquireDomainLeaseRow(domain:))
+  }
+
+  "-- Takes the issuance lease for one domain if nobody else holds a live one
+-- (or this owner already does): at most one issuer per domain across all
+-- control-plane nodes. No row back = someone else holds it.
+update domains
+set lease_owner = $2,
+    lease_until = (now() at time zone 'utc') + make_interval(secs => $3)
+where domain = $1
+  and (lease_until is null or lease_until < (now() at time zone 'utc') or lease_owner = $2)
+returning domain;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(domain))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.float(arg_3))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `attach_domain` query
+/// defined in `./src/control_plane/persistence/sql/attach_domain.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type AttachDomainRow {
+  AttachDomainRow(
+    domain: String,
+    app_id: Option(Uuid),
+    kind: DomainKind,
+    target_port: Int,
+    status: CertStatus,
+    cert_chain_pem: Option(String),
+    cert_key_sealed: Option(BitArray),
+    not_before: Option(Timestamp),
+    not_after: Option(Timestamp),
+    renew_after: Option(Timestamp),
+    last_error: Option(String),
+    failures: Int,
+    next_attempt_at: Timestamp,
+    lease_owner: Option(String),
+    lease_until: Option(Timestamp),
+  )
+}
+
+/// Attaches a domain (already normalised) to an app, or records the
+/// platform wildcard. Starts at 'awaiting_dns'; the issuer takes it from
+/// there.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn attach_domain(
+  db: pog.Connection,
+  arg_1: String,
+  arg_2: Uuid,
+  arg_3: DomainKind,
+  arg_4: Int,
+) -> Result(pog.Returned(AttachDomainRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    use app_id <- decode.field(1, decode.optional(uuid_decoder()))
+    use kind <- decode.field(2, domain_kind_decoder())
+    use target_port <- decode.field(3, decode.int)
+    use status <- decode.field(4, cert_status_decoder())
+    use cert_chain_pem <- decode.field(5, decode.optional(decode.string))
+    use cert_key_sealed <- decode.field(6, decode.optional(decode.bit_array))
+    use not_before <- decode.field(7, decode.optional(pog.timestamp_decoder()))
+    use not_after <- decode.field(8, decode.optional(pog.timestamp_decoder()))
+    use renew_after <- decode.field(9, decode.optional(pog.timestamp_decoder()))
+    use last_error <- decode.field(10, decode.optional(decode.string))
+    use failures <- decode.field(11, decode.int)
+    use next_attempt_at <- decode.field(12, pog.timestamp_decoder())
+    use lease_owner <- decode.field(13, decode.optional(decode.string))
+    use lease_until <- decode.field(
+      14,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    decode.success(AttachDomainRow(
+      domain:,
+      app_id:,
+      kind:,
+      target_port:,
+      status:,
+      cert_chain_pem:,
+      cert_key_sealed:,
+      not_before:,
+      not_after:,
+      renew_after:,
+      last_error:,
+      failures:,
+      next_attempt_at:,
+      lease_owner:,
+      lease_until:,
+    ))
+  }
+
+  "-- Attaches a domain (already normalised) to an app, or records the
+-- platform wildcard. Starts at 'awaiting_dns'; the issuer takes it from
+-- there.
+insert into domains (domain, app_id, kind, target_port)
+values ($1, $2, $3, $4)
+returning domain, app_id, kind, target_port, status, cert_chain_pem, cert_key_sealed, not_before, not_after, renew_after, last_error, failures, next_attempt_at, lease_owner, lease_until;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
+  |> pog.parameter(pog.text(uuid.to_string(arg_2)))
+  |> pog.parameter(domain_kind_encoder(arg_3))
+  |> pog.parameter(pog.int(arg_4))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `attach_platform_wildcard` query
+/// defined in `./src/control_plane/persistence/sql/attach_platform_wildcard.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type AttachPlatformWildcardRow {
+  AttachPlatformWildcardRow(
+    domain: String,
+    app_id: Option(Uuid),
+    kind: DomainKind,
+    target_port: Int,
+    status: CertStatus,
+    cert_chain_pem: Option(String),
+    cert_key_sealed: Option(BitArray),
+    not_before: Option(Timestamp),
+    not_after: Option(Timestamp),
+    renew_after: Option(Timestamp),
+    last_error: Option(String),
+    failures: Int,
+    next_attempt_at: Timestamp,
+    lease_owner: Option(String),
+    lease_until: Option(Timestamp),
+  )
+}
+
+/// Records the platform wildcard (`*.<platform domain>`): no app - every
+/// app's `<name>.<platform domain>` is served from its one certificate,
+/// obtained with DNS-01.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn attach_platform_wildcard(
+  db: pog.Connection,
+  arg_1: String,
+) -> Result(pog.Returned(AttachPlatformWildcardRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    use app_id <- decode.field(1, decode.optional(uuid_decoder()))
+    use kind <- decode.field(2, domain_kind_decoder())
+    use target_port <- decode.field(3, decode.int)
+    use status <- decode.field(4, cert_status_decoder())
+    use cert_chain_pem <- decode.field(5, decode.optional(decode.string))
+    use cert_key_sealed <- decode.field(6, decode.optional(decode.bit_array))
+    use not_before <- decode.field(7, decode.optional(pog.timestamp_decoder()))
+    use not_after <- decode.field(8, decode.optional(pog.timestamp_decoder()))
+    use renew_after <- decode.field(9, decode.optional(pog.timestamp_decoder()))
+    use last_error <- decode.field(10, decode.optional(decode.string))
+    use failures <- decode.field(11, decode.int)
+    use next_attempt_at <- decode.field(12, pog.timestamp_decoder())
+    use lease_owner <- decode.field(13, decode.optional(decode.string))
+    use lease_until <- decode.field(
+      14,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    decode.success(AttachPlatformWildcardRow(
+      domain:,
+      app_id:,
+      kind:,
+      target_port:,
+      status:,
+      cert_chain_pem:,
+      cert_key_sealed:,
+      not_before:,
+      not_after:,
+      renew_after:,
+      last_error:,
+      failures:,
+      next_attempt_at:,
+      lease_owner:,
+      lease_until:,
+    ))
+  }
+
+  "-- Records the platform wildcard (`*.<platform domain>`): no app - every
+-- app's `<name>.<platform domain>` is served from its one certificate,
+-- obtained with DNS-01.
+insert into domains (domain, kind, target_port)
+values ($1, 'platform_wildcard', 0)
+on conflict (domain) do nothing
+returning domain, app_id, kind, target_port, status, cert_chain_pem, cert_key_sealed, not_before, not_after, renew_after, last_error, failures, next_attempt_at, lease_owner, lease_until;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `complete_release_build` query
 /// defined in `./src/control_plane/persistence/sql/complete_release_build.sql`.
 ///
@@ -216,6 +445,48 @@ where placement_id = $1
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(placement_id)))
   |> pog.parameter(pog.float(arg_2))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `create_acme_account` query
+/// defined in `./src/control_plane/persistence/sql/create_acme_account.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CreateAcmeAccountRow {
+  CreateAcmeAccountRow(directory_url: String)
+}
+
+/// First writer wins: if another node registered the account concurrently,
+/// nothing is inserted and the caller re-reads the stored one.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn create_acme_account(
+  db: pog.Connection,
+  arg_1: String,
+  arg_2: String,
+  arg_3: BitArray,
+) -> Result(pog.Returned(CreateAcmeAccountRow), pog.QueryError) {
+  let decoder = {
+    use directory_url <- decode.field(0, decode.string)
+    decode.success(CreateAcmeAccountRow(directory_url:))
+  }
+
+  "-- First writer wins: if another node registered the account concurrently,
+-- nothing is inserted and the caller re-reads the stored one.
+insert into acme_accounts (directory_url, account_url, key_sealed)
+values ($1, $2, $3)
+on conflict (directory_url) do nothing
+returning directory_url;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.bytea(arg_3))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -1047,6 +1318,220 @@ returning id, app_id, version, artifact_ref, strategy, status, previous_release_
   |> pog.execute(db)
 }
 
+/// A row you get from running the `delete_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/delete_acme_challenge.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type DeleteAcmeChallengeRow {
+  DeleteAcmeChallengeRow(token: String)
+}
+
+/// Runs the `delete_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/delete_acme_challenge.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn delete_acme_challenge(
+  db: pog.Connection,
+  token: String,
+) -> Result(pog.Returned(DeleteAcmeChallengeRow), pog.QueryError) {
+  let decoder = {
+    use token <- decode.field(0, decode.string)
+    decode.success(DeleteAcmeChallengeRow(token:))
+  }
+
+  "delete from acme_challenges
+where token = $1
+returning token;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(token))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `detach_domain` query
+/// defined in `./src/control_plane/persistence/sql/detach_domain.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type DetachDomainRow {
+  DetachDomainRow(domain: String)
+}
+
+/// Runs the `detach_domain` query
+/// defined in `./src/control_plane/persistence/sql/detach_domain.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn detach_domain(
+  db: pog.Connection,
+  domain: String,
+) -> Result(pog.Returned(DetachDomainRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    decode.success(DetachDomainRow(domain:))
+  }
+
+  "delete from domains
+where domain = $1
+returning domain;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(domain))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `find_route_for_domain` query
+/// defined in `./src/control_plane/persistence/sql/find_route_for_domain.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type FindRouteForDomainRow {
+  FindRouteForDomainRow(
+    target_port: Int,
+    instance_id: Uuid,
+    node_id: Uuid,
+    mesh_ip: String,
+  )
+}
+
+/// Minimal forwarding (until edge routing exists): one running instance of
+/// the app a domain is attached to, with the node it runs on.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn find_route_for_domain(
+  db: pog.Connection,
+  d_omain: String,
+) -> Result(pog.Returned(FindRouteForDomainRow), pog.QueryError) {
+  let decoder = {
+    use target_port <- decode.field(0, decode.int)
+    use instance_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use mesh_ip <- decode.field(3, decode.string)
+    decode.success(FindRouteForDomainRow(
+      target_port:,
+      instance_id:,
+      node_id:,
+      mesh_ip:,
+    ))
+  }
+
+  "-- Minimal forwarding (until edge routing exists): one running instance of
+-- the app a domain is attached to, with the node it runs on.
+select d.target_port, i.id as instance_id, n.id as node_id, n.mesh_ip
+from domains d
+join placements p on p.app_id = d.app_id
+join instances i on i.placement_id = p.id
+join nodes n on n.id = i.node_id
+where d.domain = $1 and i.status = 'running'
+order by i.started_at desc
+limit 1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(d_omain))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `get_acme_account` query
+/// defined in `./src/control_plane/persistence/sql/get_acme_account.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetAcmeAccountRow {
+  GetAcmeAccountRow(
+    directory_url: String,
+    account_url: String,
+    key_sealed: BitArray,
+  )
+}
+
+/// Runs the `get_acme_account` query
+/// defined in `./src/control_plane/persistence/sql/get_acme_account.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_acme_account(
+  db: pog.Connection,
+  arg_1: String,
+) -> Result(pog.Returned(GetAcmeAccountRow), pog.QueryError) {
+  let decoder = {
+    use directory_url <- decode.field(0, decode.string)
+    use account_url <- decode.field(1, decode.string)
+    use key_sealed <- decode.field(2, decode.bit_array)
+    decode.success(GetAcmeAccountRow(directory_url:, account_url:, key_sealed:))
+  }
+
+  "select directory_url, account_url, key_sealed
+from acme_accounts
+where directory_url = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `get_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/get_acme_challenge.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetAcmeChallengeRow {
+  GetAcmeChallengeRow(
+    token: String,
+    key_authorization: String,
+    domain: String,
+    expires_at: Timestamp,
+  )
+}
+
+/// Runs the `get_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/get_acme_challenge.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_acme_challenge(
+  db: pog.Connection,
+  token: String,
+) -> Result(pog.Returned(GetAcmeChallengeRow), pog.QueryError) {
+  let decoder = {
+    use token <- decode.field(0, decode.string)
+    use key_authorization <- decode.field(1, decode.string)
+    use domain <- decode.field(2, decode.string)
+    use expires_at <- decode.field(3, pog.timestamp_decoder())
+    decode.success(GetAcmeChallengeRow(
+      token:,
+      key_authorization:,
+      domain:,
+      expires_at:,
+    ))
+  }
+
+  "select token, key_authorization, domain, expires_at
+from acme_challenges
+where token = $1 and expires_at > (now() at time zone 'utc');
+"
+  |> pog.query
+  |> pog.parameter(pog.text(token))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `get_application_by_id` query
 /// defined in `./src/control_plane/persistence/sql/get_application_by_id.sql`.
 ///
@@ -1097,6 +1582,90 @@ where id = $1;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `get_domain` query
+/// defined in `./src/control_plane/persistence/sql/get_domain.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type GetDomainRow {
+  GetDomainRow(
+    domain: String,
+    app_id: Option(Uuid),
+    kind: DomainKind,
+    target_port: Int,
+    status: CertStatus,
+    cert_chain_pem: Option(String),
+    cert_key_sealed: Option(BitArray),
+    not_before: Option(Timestamp),
+    not_after: Option(Timestamp),
+    renew_after: Option(Timestamp),
+    last_error: Option(String),
+    failures: Int,
+    next_attempt_at: Timestamp,
+    lease_owner: Option(String),
+    lease_until: Option(Timestamp),
+  )
+}
+
+/// Runs the `get_domain` query
+/// defined in `./src/control_plane/persistence/sql/get_domain.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn get_domain(
+  db: pog.Connection,
+  arg_1: String,
+) -> Result(pog.Returned(GetDomainRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    use app_id <- decode.field(1, decode.optional(uuid_decoder()))
+    use kind <- decode.field(2, domain_kind_decoder())
+    use target_port <- decode.field(3, decode.int)
+    use status <- decode.field(4, cert_status_decoder())
+    use cert_chain_pem <- decode.field(5, decode.optional(decode.string))
+    use cert_key_sealed <- decode.field(6, decode.optional(decode.bit_array))
+    use not_before <- decode.field(7, decode.optional(pog.timestamp_decoder()))
+    use not_after <- decode.field(8, decode.optional(pog.timestamp_decoder()))
+    use renew_after <- decode.field(9, decode.optional(pog.timestamp_decoder()))
+    use last_error <- decode.field(10, decode.optional(decode.string))
+    use failures <- decode.field(11, decode.int)
+    use next_attempt_at <- decode.field(12, pog.timestamp_decoder())
+    use lease_owner <- decode.field(13, decode.optional(decode.string))
+    use lease_until <- decode.field(
+      14,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    decode.success(GetDomainRow(
+      domain:,
+      app_id:,
+      kind:,
+      target_port:,
+      status:,
+      cert_chain_pem:,
+      cert_key_sealed:,
+      not_before:,
+      not_after:,
+      renew_after:,
+      last_error:,
+      failures:,
+      next_attempt_at:,
+      lease_owner:,
+      lease_until:,
+    ))
+  }
+
+  "select domain, app_id, kind, target_port, status, cert_chain_pem, cert_key_sealed, not_before, not_after, renew_after, last_error, failures, next_attempt_at, lease_owner, lease_until
+from domains
+where domain = $1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -1841,6 +2410,88 @@ order by created_at desc;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_domains` query
+/// defined in `./src/control_plane/persistence/sql/list_domains.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListDomainsRow {
+  ListDomainsRow(
+    domain: String,
+    app_id: Option(Uuid),
+    kind: DomainKind,
+    target_port: Int,
+    status: CertStatus,
+    cert_chain_pem: Option(String),
+    cert_key_sealed: Option(BitArray),
+    not_before: Option(Timestamp),
+    not_after: Option(Timestamp),
+    renew_after: Option(Timestamp),
+    last_error: Option(String),
+    failures: Int,
+    next_attempt_at: Timestamp,
+    lease_owner: Option(String),
+    lease_until: Option(Timestamp),
+  )
+}
+
+/// Every attached domain, for the renewal scheduler to pick from.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_domains(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListDomainsRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    use app_id <- decode.field(1, decode.optional(uuid_decoder()))
+    use kind <- decode.field(2, domain_kind_decoder())
+    use target_port <- decode.field(3, decode.int)
+    use status <- decode.field(4, cert_status_decoder())
+    use cert_chain_pem <- decode.field(5, decode.optional(decode.string))
+    use cert_key_sealed <- decode.field(6, decode.optional(decode.bit_array))
+    use not_before <- decode.field(7, decode.optional(pog.timestamp_decoder()))
+    use not_after <- decode.field(8, decode.optional(pog.timestamp_decoder()))
+    use renew_after <- decode.field(9, decode.optional(pog.timestamp_decoder()))
+    use last_error <- decode.field(10, decode.optional(decode.string))
+    use failures <- decode.field(11, decode.int)
+    use next_attempt_at <- decode.field(12, pog.timestamp_decoder())
+    use lease_owner <- decode.field(13, decode.optional(decode.string))
+    use lease_until <- decode.field(
+      14,
+      decode.optional(pog.timestamp_decoder()),
+    )
+    decode.success(ListDomainsRow(
+      domain:,
+      app_id:,
+      kind:,
+      target_port:,
+      status:,
+      cert_chain_pem:,
+      cert_key_sealed:,
+      not_before:,
+      not_after:,
+      renew_after:,
+      last_error:,
+      failures:,
+      next_attempt_at:,
+      lease_owner:,
+      lease_until:,
+    ))
+  }
+
+  "-- Every attached domain, for the renewal scheduler to pick from.
+select domain, app_id, kind, target_port, status, cert_chain_pem, cert_key_sealed, not_before, not_after, renew_after, last_error, failures, next_attempt_at, lease_owner, lease_until
+from domains
+order by domain;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_hot_upgrade_attempts_for_deploy` query
 /// defined in `./src/control_plane/persistence/sql/list_hot_upgrade_attempts_for_deploy.sql`.
 ///
@@ -2079,6 +2730,52 @@ order by started_at desc;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(placement_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `list_live_acme_challenges` query
+/// defined in `./src/control_plane/persistence/sql/list_live_acme_challenges.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListLiveAcmeChallengesRow {
+  ListLiveAcmeChallengesRow(
+    token: String,
+    key_authorization: String,
+    domain: String,
+    expires_at: Timestamp,
+  )
+}
+
+/// Challenges still being validated, for an edge node that just subscribed.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_live_acme_challenges(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListLiveAcmeChallengesRow), pog.QueryError) {
+  let decoder = {
+    use token <- decode.field(0, decode.string)
+    use key_authorization <- decode.field(1, decode.string)
+    use domain <- decode.field(2, decode.string)
+    use expires_at <- decode.field(3, pog.timestamp_decoder())
+    decode.success(ListLiveAcmeChallengesRow(
+      token:,
+      key_authorization:,
+      domain:,
+      expires_at:,
+    ))
+  }
+
+  "-- Challenges still being validated, for an edge node that just subscribed.
+select token, key_authorization, domain, expires_at
+from acme_challenges
+where expires_at > (now() at time zone 'utc');
+"
+  |> pog.query
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -2325,6 +3022,51 @@ order by version desc;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `put_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/put_acme_challenge.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type PutAcmeChallengeRow {
+  PutAcmeChallengeRow(token: String)
+}
+
+/// Runs the `put_acme_challenge` query
+/// defined in `./src/control_plane/persistence/sql/put_acme_challenge.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn put_acme_challenge(
+  db: pog.Connection,
+  arg_1: String,
+  arg_2: String,
+  arg_3: String,
+  arg_4: Timestamp,
+) -> Result(pog.Returned(PutAcmeChallengeRow), pog.QueryError) {
+  let decoder = {
+    use token <- decode.field(0, decode.string)
+    decode.success(PutAcmeChallengeRow(token:))
+  }
+
+  "insert into acme_challenges (token, key_authorization, domain, expires_at)
+values ($1, $2, $3, $4)
+on conflict (token) do update
+  set key_authorization = excluded.key_authorization,
+      domain = excluded.domain,
+      expires_at = excluded.expires_at
+returning token;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(arg_1))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.text(arg_3))
+  |> pog.parameter(pog.timestamp(arg_4))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `record_release_image` query
 /// defined in `./src/control_plane/persistence/sql/record_release_image.sql`.
 ///
@@ -2376,6 +3118,44 @@ returning release_id, rootfs_source, rootfs_sha256, created_at;
   |> pog.parameter(pog.text(uuid.to_string(arg_1)))
   |> pog.parameter(pog.text(arg_2))
   |> pog.parameter(pog.text(arg_3))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `release_domain_lease` query
+/// defined in `./src/control_plane/persistence/sql/release_domain_lease.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ReleaseDomainLeaseRow {
+  ReleaseDomainLeaseRow(domain: String)
+}
+
+/// Runs the `release_domain_lease` query
+/// defined in `./src/control_plane/persistence/sql/release_domain_lease.sql`.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn release_domain_lease(
+  db: pog.Connection,
+  domain: String,
+  lease_owner: String,
+) -> Result(pog.Returned(ReleaseDomainLeaseRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    decode.success(ReleaseDomainLeaseRow(domain:))
+  }
+
+  "update domains
+set lease_owner = null, lease_until = null
+where domain = $1 and lease_owner = $2
+returning domain;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(domain))
+  |> pog.parameter(pog.text(lease_owner))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -2468,6 +3248,111 @@ returning id, org_id, name, created_at;
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(id)))
   |> pog.parameter(pog.text(name))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `set_domain_status` query
+/// defined in `./src/control_plane/persistence/sql/set_domain_status.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type SetDomainStatusRow {
+  SetDomainStatusRow(domain: String)
+}
+
+/// Records where issuance stands, without touching the certificate itself.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn set_domain_status(
+  db: pog.Connection,
+  domain: String,
+  arg_2: CertStatus,
+  arg_3: String,
+  arg_4: Int,
+  arg_5: Timestamp,
+) -> Result(pog.Returned(SetDomainStatusRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    decode.success(SetDomainStatusRow(domain:))
+  }
+
+  "-- Records where issuance stands, without touching the certificate itself.
+update domains
+set status = $2,
+    last_error = nullif($3, ''),
+    failures = $4,
+    next_attempt_at = $5,
+    updated_at = (now() at time zone 'utc')
+where domain = $1
+returning domain;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(domain))
+  |> pog.parameter(cert_status_encoder(arg_2))
+  |> pog.parameter(pog.text(arg_3))
+  |> pog.parameter(pog.int(arg_4))
+  |> pog.parameter(pog.timestamp(arg_5))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `store_domain_certificate` query
+/// defined in `./src/control_plane/persistence/sql/store_domain_certificate.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type StoreDomainCertificateRow {
+  StoreDomainCertificateRow(domain: String)
+}
+
+/// A new certificate is in force: chain, sealed key, validity and when
+/// renewal is due; the failure count and error are cleared.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn store_domain_certificate(
+  db: pog.Connection,
+  domain: String,
+  arg_2: String,
+  arg_3: BitArray,
+  arg_4: Timestamp,
+  arg_5: Timestamp,
+  arg_6: Timestamp,
+) -> Result(pog.Returned(StoreDomainCertificateRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    decode.success(StoreDomainCertificateRow(domain:))
+  }
+
+  "-- A new certificate is in force: chain, sealed key, validity and when
+-- renewal is due; the failure count and error are cleared.
+update domains
+set status = 'issued',
+    cert_chain_pem = $2,
+    cert_key_sealed = $3,
+    not_before = $4,
+    not_after = $5,
+    renew_after = $6,
+    last_error = null,
+    failures = 0,
+    next_attempt_at = $6,
+    updated_at = (now() at time zone 'utc')
+where domain = $1
+returning domain;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(domain))
+  |> pog.parameter(pog.text(arg_2))
+  |> pog.parameter(pog.bytea(arg_3))
+  |> pog.parameter(pog.timestamp(arg_4))
+  |> pog.parameter(pog.timestamp(arg_5))
+  |> pog.parameter(pog.timestamp(arg_6))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }
@@ -3004,6 +3889,72 @@ returning id, app_id, region_id, desired_release_id, desired_replica_count, crea
 }
 
 // --- Enums -------------------------------------------------------------------
+
+/// Corresponds to the Postgres `cert_status` enum.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type CertStatus {
+  CaaBlocked
+  IssueFailed
+  Renewing
+  Issued
+  Issuing
+  AwaitingDns
+}
+
+fn cert_status_decoder() -> decode.Decoder(CertStatus) {
+  use cert_status <- decode.then(decode.string)
+  case cert_status {
+    "caa_blocked" -> decode.success(CaaBlocked)
+    "issue_failed" -> decode.success(IssueFailed)
+    "renewing" -> decode.success(Renewing)
+    "issued" -> decode.success(Issued)
+    "issuing" -> decode.success(Issuing)
+    "awaiting_dns" -> decode.success(AwaitingDns)
+    _ -> decode.failure(CaaBlocked, "CertStatus")
+  }
+}
+
+fn cert_status_encoder(cert_status) -> pog.Value {
+  case cert_status {
+    CaaBlocked -> "caa_blocked"
+    IssueFailed -> "issue_failed"
+    Renewing -> "renewing"
+    Issued -> "issued"
+    Issuing -> "issuing"
+    AwaitingDns -> "awaiting_dns"
+  }
+  |> pog.text
+}
+
+/// Corresponds to the Postgres `domain_kind` enum.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type DomainKind {
+  PlatformWildcard
+  Custom
+}
+
+fn domain_kind_decoder() -> decode.Decoder(DomainKind) {
+  use domain_kind <- decode.then(decode.string)
+  case domain_kind {
+    "platform_wildcard" -> decode.success(PlatformWildcard)
+    "custom" -> decode.success(Custom)
+    _ -> decode.failure(PlatformWildcard, "DomainKind")
+  }
+}
+
+fn domain_kind_encoder(domain_kind) -> pog.Value {
+  case domain_kind {
+    PlatformWildcard -> "platform_wildcard"
+    Custom -> "custom"
+  }
+  |> pog.text
+}
 
 /// Corresponds to the Postgres `hot_upgrade_status` enum.
 ///

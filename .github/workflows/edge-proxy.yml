@@ -1,0 +1,38 @@
+name: edge-proxy
+
+on:
+  push:
+    paths:
+      - "edge-proxy/**"
+      - ".github/workflows/edge-proxy.yml"
+  pull_request:
+    paths:
+      - "edge-proxy/**"
+      - ".github/workflows/edge-proxy.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: edge-proxy
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.18.1"
+          rebar3-version: "3"
+      - uses: actions/cache@v4
+        with:
+          path: edge-proxy/build
+          key: ${{ runner.os }}-gleam-edge-${{ hashFiles('edge-proxy/manifest.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gleam-edge-
+      - run: gleam deps download
+      - run: gleam build
+      # Real sockets on ephemeral ports: TLS per SNI name, the HTTP
+      # listener, forwarding to a local upstream. The ACME side is tested
+      # end to end from control-plane's workflow (against Pebble).
+      - run: gleam test
+      - run: gleam format --check src test
