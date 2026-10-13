@@ -6,6 +6,7 @@ import control_plane/build
 import control_plane/certs
 import control_plane/certs/scheduler as cert_scheduler
 import control_plane/clustering
+import control_plane/clustering/health
 import control_plane/edge
 import control_plane/persistence/db
 import control_plane/scheduling
@@ -37,6 +38,7 @@ pub fn start(
   supervisor.new(supervisor.OneForOne)
   |> supervisor.add(db.supervised(db_pool_name))
   |> supervisor.add(clustering.supervised(clustering_names))
+  |> supervisor.add(health.supervised(db_pool_name, clustering_names.manager))
   |> supervisor.add(scheduling.supervised())
   |> supervisor.add(build.supervised())
   |> supervisor.add(api.supervised())

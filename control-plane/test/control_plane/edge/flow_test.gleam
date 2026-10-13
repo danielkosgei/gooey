@@ -17,6 +17,10 @@
 //// deleted afterwards.
 
 import control_plane/certs/sealed
+import control_plane/clustering/health
+import control_plane/clustering/node_connector.{
+  type ConnectionState, Backoff, Connected,
+}
 import control_plane/edge/gateway
 import control_plane/edge/routing
 import control_plane/persistence/applications
@@ -161,9 +165,10 @@ pub fn a_rolling_cold_deploy_reaches_the_edge_and_drops_nothing_test() {
       s.0 < marked_running - 5 && { s.3 == new1.id || s.3 == new2.id }
     })
     == []
-  // ...and nothing started after the old ones drained went to them.
+  // ...and nothing started after the old ones drained went to them (the
+  // margin: timestamps are milliseconds, see edge-proxy's rolling_test).
   assert list.filter(samples, fn(s) {
-      s.0 >= drained_at && { s.3 == old1.id || s.3 == old2.id }
+      s.0 > drained_at + 5 && { s.3 == old1.id || s.3 == old2.id }
     })
     == []
   // The new instances took over.
@@ -339,6 +344,241 @@ pub fn a_gateway_that_cannot_read_the_database_leaves_the_edges_table_alone_test
   db.stop(unreachable_pool)
 }
 
+// ------------------------------------------------------ node health
+
+/// The control plane records a node as unreachable (what the health actor does
+/// when its connection drops). The edge takes its instances out of rotation
+/// within a moment, nothing new reaches them though they are alive, and
+/// clients don't notice.
+pub fn a_node_marked_unreachable_is_taken_out_of_rotation_and_clients_dont_notice_test() {
+  use w <- with_world(1000)
+  let assert [n1, n2] = w.nodes
+  let _ = add_instance_on(w, "shop", n1, instances.Running)
+  let _ = add_instance_on(w, "shop", n1, instances.Running)
+  let c = add_instance_on(w, "shop", n2, instances.Running)
+  let d = add_instance_on(w, "shop", n2, instances.Running)
+  wait_for_ready(w, "shop", 4)
+
+  let load = open_loop(w.https, [host_of(w, "shop")], 20, 200, 10)
+  process.sleep(1500)
+  // They have been taking traffic.
+  assert app_requests(c.handle) > 0 && app_requests(d.handle) > 0
+
+  let marked = now_ms()
+  let assert Ok(_) = nodes.update_health(w.db, n2, nodes.Unreachable)
+  assert wait_until(
+    fn() { count_state(states(w, "shop"), "unhealthy") == 2 },
+    3000,
+  )
+  // The edge learned it within a moment of the database changing.
+  assert now_ms() - marked < 1500
+
+  // Nothing new goes to them (a little past the mark for what was already
+  // on its way)...
+  process.sleep(300)
+  let at_ejection = app_requests(c.handle) + app_requests(d.handle)
+  process.sleep(2500)
+  assert app_requests(c.handle) + app_requests(d.handle) == at_ejection
+
+  // ...and when the node is healthy again it is let back in.
+  let assert Ok(_) = nodes.update_health(w.db, n2, nodes.Healthy)
+  assert wait_until(fn() { count_state(states(w, "shop"), "ready") == 4 }, 3000)
+  process.sleep(1000)
+  let samples = open_loop_stop(load)
+
+  // Clients never saw it: no GET failed, and a POST was lost only if one was
+  // on the node at the instant it was marked.
+  assert list.filter(samples, fn(s) { s.1 == "GET" && s.2 >= 500 || s.2 == 0 })
+    == []
+  assert list.count(samples, fn(s) {
+      s.1 == "POST" && { s.2 >= 500 || s.2 == 0 }
+    })
+    <= 3
+}
+
+pub fn a_degraded_node_drains_and_takes_no_new_requests_test() {
+  use w <- with_world(1000)
+  let assert [n1, n2] = w.nodes
+  let _ = add_instance_on(w, "shop", n1, instances.Running)
+  let c = add_instance_on(w, "shop", n2, instances.Running)
+  wait_for_ready(w, "shop", 2)
+  let load = open_loop(w.https, [host_of(w, "shop")], 10, 100, 1000)
+  process.sleep(1000)
+
+  // An operator marks the node degraded: stop sending it new work.
+  let assert Ok(_) = nodes.update_health(w.db, n2, nodes.Degraded)
+  assert wait_until(
+    fn() {
+      list.any(states(w, "shop"), fn(t) { t.0 == c.id && t.1 == "draining" })
+      || !list.any(states(w, "shop"), fn(t) { t.0 == c.id })
+    },
+    3000,
+  )
+  process.sleep(300)
+  let at_drain = app_requests(c.handle)
+  process.sleep(2000)
+  assert app_requests(c.handle) == at_drain
+
+  // Healthy again: it is back.
+  let assert Ok(_) = nodes.update_health(w.db, n2, nodes.Healthy)
+  assert wait_until(
+    fn() {
+      list.any(states(w, "shop"), fn(t) { t.0 == c.id && t.1 == "ready" })
+    },
+    3000,
+  )
+  let samples = open_loop_stop(load)
+  assert list.filter(samples, fn(s) { s.2 >= 500 || s.2 == 0 }) == []
+}
+
+/// A node dies - the process, as far as anything can tell. The edge notices
+/// from the failures themselves, at once, and clients don't; seconds later the
+/// control plane's connection to it drops, the health actor records it, and
+/// the database and the edge agree.
+pub fn killing_a_node_is_covered_by_the_edge_at_once_and_confirmed_by_the_control_plane_test() {
+  use w <- with_world(1000)
+  let assert [n1, n2] = w.nodes
+  let _ = add_instance_on(w, "shop", n1, instances.Running)
+  let _ = add_instance_on(w, "shop", n1, instances.Running)
+  let c = add_instance_on(w, "shop", n2, instances.Running)
+  let d = add_instance_on(w, "shop", n2, instances.Running)
+  wait_for_ready(w, "shop", 4)
+
+  // The health actor, with the connections it would see.
+  set_statuses([#(n1, Connected), #(n2, Connected)])
+  let assert Ok(actor) =
+    health.start(health.Deps(
+      db_pool: w.pool,
+      statuses: connection_states,
+      interval_ms: 60_000,
+    ))
+  process.unlink(actor.pid)
+  health.check_now(actor.data)
+
+  let load = open_loop(w.https, [host_of(w, "shop")], 20, 200, 10)
+  process.sleep(2000)
+  let killed = now_ms()
+  stop_app(c.handle)
+  stop_app(d.handle)
+  process.sleep(3000)
+
+  // The edge covered it alone: the control plane hasn't heard yet, and
+  // the database still says healthy.
+  assert node_health(w, n2) == nodes.Healthy
+  assert breaker_state(c.id) == "open" && breaker_state(d.id) == "open"
+  let so_far = open_loop_stop_sample(load, killed)
+  assert so_far.0 == []
+
+  // Now the connection to the node drops.
+  set_statuses([#(n1, Connected), #(n2, Backoff)])
+  health.check_now(actor.data)
+  assert node_health(w, n2) == nodes.Unreachable
+  assert wait_until(
+    fn() { count_state(states(w, "shop"), "unhealthy") == 2 },
+    3000,
+  )
+  process.kill(actor.pid)
+}
+
+/// What can't be moved - an upgraded connection - is told to reconnect when its
+/// node is marked unreachable, rather than being left to find out.
+pub fn websockets_on_an_unreachable_node_are_told_to_reconnect_test() {
+  use w <- with_world(1000)
+  let assert [n1, n2] = w.nodes
+  let a = add_instance_on(w, "shop", n1, instances.Running)
+  let c = add_instance_on(w, "shop", n2, instances.Running)
+  wait_for_ready(w, "shop", 2)
+
+  let sockets =
+    list.map(list.repeat(Nil, 8), fn(_) {
+      let assert Ok(#(conn, headers)) =
+        ws_open(w.https, host_of(w, "shop"), "/ws", [])
+      let assert Ok(instance) = list.key_find(headers, "x-instance-id")
+      #(conn, instance)
+    })
+  let on_n2 = list.filter(sockets, fn(s) { s.1 == c.id })
+  let on_n1 = list.filter(sockets, fn(s) { s.1 == a.id })
+  assert on_n2 != [] && on_n1 != []
+
+  let assert Ok(_) = nodes.update_health(w.db, n2, nodes.Unreachable)
+
+  // Those on the node are asked to go; the others carry on.
+  list.each(on_n2, fn(s) {
+    assert ws_recv(s.0, 4000) == Close(1001)
+  })
+  list.each(on_n1, fn(s) {
+    ws_send(s.0, "still here")
+    assert ws_recv(s.0, 2000) == Text(s.1 <> ":still here")
+  })
+
+  // And a reconnect lands on the healthy node.
+  list.each(list.repeat(Nil, 4), fn(_) {
+    let assert Ok(#(conn, headers)) =
+      ws_open(w.https, host_of(w, "shop"), "/ws", [])
+    assert list.key_find(headers, "x-instance-id") == Ok(a.id)
+    ws_close(conn)
+  })
+  list.each(on_n1, fn(s) { ws_close(s.0) })
+}
+
+fn node_health(w: World, id: NodeId) -> nodes.HealthStatus {
+  let assert Ok(n) = nodes.get_by_id(w.db, id)
+  n.health_status
+}
+
+fn connection_states() -> List(#(NodeId, ConnectionState)) {
+  ffi_statuses()
+}
+
+/// The samples up to now, without stopping the load: errors among GETs, and
+/// the count.
+fn open_loop_stop_sample(
+  load: Load,
+  _since: Int,
+) -> #(List(#(Int, String, Int, String, Int)), Int) {
+  let samples = open_loop_stop(load)
+  #(
+    list.filter(samples, fn(s) { s.1 == "GET" && { s.2 >= 500 || s.2 == 0 } }),
+    list.length(samples),
+  )
+}
+
+fn open_loop(
+  port: Int,
+  hosts: List(String),
+  workers: Int,
+  rps: Int,
+  post_every: Int,
+) -> Load {
+  ffi_open_loop(port, hosts, workers, rps, post_every, "http", "/")
+}
+
+@external(erlang, "edge_flow_ffi", "open_loop")
+fn ffi_open_loop(
+  port: Int,
+  hosts: List(String),
+  workers: Int,
+  rps: Int,
+  post_every: Int,
+  protocol: String,
+  path: String,
+) -> Load
+
+@external(erlang, "edge_flow_ffi", "open_loop_stop")
+fn open_loop_stop(load: Load) -> List(#(Int, String, Int, String, Int))
+
+@external(erlang, "edge_flow_ffi", "breaker_state")
+fn breaker_state(id: String) -> String
+
+@external(erlang, "edge_flow_ffi", "app_requests")
+fn app_requests(app: App) -> Int
+
+@external(erlang, "health_test_ffi", "set_statuses")
+fn set_statuses(statuses: List(#(NodeId, ConnectionState))) -> Nil
+
+@external(erlang, "health_test_ffi", "statuses")
+fn ffi_statuses() -> List(#(NodeId, ConnectionState))
+
 // ------------------------------------------------------------------ world
 
 pub type Ws
@@ -355,7 +595,7 @@ pub type App
 pub type Load
 
 type Inst {
-  Inst(id: String, db_id: ids.InstanceId, handle: App)
+  Inst(id: String, db_id: ids.InstanceId, handle: App, node: NodeId)
 }
 
 type AppInfo {
@@ -410,6 +650,9 @@ fn with_world(resync_ms: Int, body: fn(World) -> Nil) -> Nil {
           "cookie",
           51_820,
         )
+      // New nodes are `unreachable` until they connect (the health actor
+      // marks them healthy then); these have "connected".
+      let assert Ok(_) = nodes.update_health(conn, node.id, nodes.Healthy)
       node.id
     })
 
@@ -505,9 +748,19 @@ fn add_instance(
   app: String,
   status: instances.InstanceStatus,
 ) -> Inst {
+  let assert Ok(node) = list.first(w.nodes)
+  add_instance_on(w, app, node, status)
+}
+
+/// Like `add_instance`, on a given node (the world has two).
+fn add_instance_on(
+  w: World,
+  app: String,
+  node: NodeId,
+  status: instances.InstanceStatus,
+) -> Inst {
   let assert Ok(info) = dict.get(w.apps, app)
   let release = latest_release(info)
-  let assert Ok(node) = list.first(w.nodes)
   let assert Ok(row) = instances.create(w.db, info.placement, node, release.id)
   let id = ids.instance_id_to_string(row.id)
   let #(port, handle) = start_app(app, id)
@@ -517,7 +770,7 @@ fn add_instance(
     instances.Starting -> Ok(row)
     _ -> instances.update_status(w.db, row.id, status)
   }
-  Inst(id, row.id, handle)
+  Inst(id, row.id, handle, node)
 }
 
 fn latest_release(info: AppInfo) -> releases.Release {

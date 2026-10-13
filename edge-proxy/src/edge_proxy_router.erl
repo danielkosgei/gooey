@@ -50,31 +50,49 @@ guard(Sni, Host) ->
             end
     end.
 
-route(Req, Env, Host, ReqId) ->
+route(Req0, Env, Host, ReqId) ->
     case edge_proxy_table:lookup(Host) of
         {error, unknown_host} ->
-            error_reply(404, <<"Not Found: no app is served at this address\n">>, Req);
+            error_reply(404, <<"Not Found: no app is served at this address\n">>, Req0);
         {ok, Key, Targets} ->
+            edge_proxy_health:note_request(),
             Ready = edge_proxy_select:ready(Targets),
-            Pin = edge_proxy_affinity:pin(cookies(Req), Key, Ready),
-            Ctx0 = #{pin => Pin, host => Host, request_id => ReqId},
-            Selector = edge_proxy_select:selector(),
-            case Selector:pick(Key, Targets, Ctx0) of
+            Pin = edge_proxy_affinity:pin(cookies(Req0), Key, Ready),
+            {Body, Req} = prepare_body(Req0),
+            Ctx = (request_ctx(Req, Host, ReqId))#{body => Body, pin => Pin},
+            case pick(Key, Targets, Ctx, []) of
                 {error, no_ready} ->
                     Retry = integer_to_binary(edge_proxy_config:get(retry_after_seconds)),
                     error_reply(503, [{<<"retry-after">>, Retry}],
-                                <<"Service Unavailable: the app is starting or being replaced\n">>, Req);
+                                <<"Service Unavailable: no instance is ready to take this request\n">>, Req);
                 {ok, Target} ->
-                    send(Req, Env, Key, Target, request_ctx(Req, Host, ReqId))
+                    attempt(Req, Env, Key, Targets, Target, Ctx, [], 1)
             end
     end.
 
-send(Req, Env, {AppId, _} = Key, #{id := TargetId} = Target, Ctx) ->
-    Upgrade = is_upgrade(Req),
-    case case Upgrade of
+pick(Key, Targets, Ctx, Tried) ->
+    (edge_proxy_select:selector()):pick(Key, Targets, Ctx#{exclude => Tried}).
+
+%% One attempt at one target - and, if it fails before anything was sent to the
+%% client, perhaps another at a different one (docs/edge-failover.md):
+%%
+%%   - a failure to *connect* means nothing reached the instance, so any
+%%     request that can be sent again may go to another;
+%%   - a failure after the request was sent (it was reset, closed, or never
+%%     answered) may have been acted on, so only a request that is safe to
+%%     repeat - GET, HEAD, OPTIONS, or one carrying an `Idempotency-Key` - may;
+%%   - either way the body must be replayable (none, or small enough to have
+%%     been read first), the request must have tries left, another candidate
+%%     must exist, and the retry budget must allow it (it exists so a failing
+%%     node can't multiply the load on the others).
+%% Otherwise the client is told: 502 / 504 with a body that says it was not
+%% retried, or 503 when nothing healthy is left.
+attempt(Req, Env, {AppId, _} = Key, Targets, #{id := TargetId} = Target, Ctx, Tried, Attempt) ->
+    Result = case is_upgrade(Req) of
         true -> edge_proxy_upstream:tunnel(Req, Target, Ctx);
-        false -> edge_proxy_upstream:forward(Req, Target, Ctx)
-    end of
+        false -> edge_proxy_upstream:forward(Req, Target, Ctx#{target => Target})
+    end,
+    case Result of
         {ok, Req1, Status} ->
             edge_proxy_metrics:inc({requests, AppId, TargetId, class(Status)}),
             {stop, Req1};
@@ -82,8 +100,88 @@ send(Req, Env, {AppId, _} = Key, #{id := TargetId} = Target, Ctx) ->
             edge_proxy_metrics:inc({requests, AppId, TargetId, <<"1xx">>}),
             {ok, switch(Req, Key, TargetId, UpHeaders, UpSock), Env};
         {{error, Reason}, Req1} ->
-            failed(Reason, Req1)
+            edge_proxy_metrics:inc({upstream_failure, failure_name(Reason)}),
+            Tried1 = [TargetId | Tried],
+            case retry_target(Req1, Key, Targets, Ctx, Reason, Tried1, Attempt) of
+                {retry, Next} ->
+                    edge_proxy_metrics:inc({retry, failure_name(Reason)}),
+                    attempt(Req1, Env, Key, Targets, Next, Ctx, Tried1, Attempt + 1);
+                {give_up, Why} ->
+                    failed(Reason, Why, Req1)
+            end
     end.
+
+%% Whether (and where) to retry: `{retry, Target}` or `{give_up, Why}`.
+retry_target(Req, Key, Targets, Ctx, Reason, Tried, Attempt) ->
+    %% A body that was buffered (or none) can be sent again. A streamed one
+    %% can't - unless nothing was read from the client yet, which is the case
+    %% when the connection to the instance could not even be made.
+    Replayable = maps:get(body, Ctx) =/= stream orelse connect_failure(Reason),
+    case Attempt < edge_proxy_config:get(max_attempts) of
+        false -> {give_up, no_tries_left};
+        true when not Replayable -> {give_up, not_replayable};
+        true ->
+            case safe_to_repeat(Reason, Req) of
+                false -> {give_up, not_safe};
+                true ->
+                    case pick(Key, Targets, Ctx, Tried) of
+                        {error, no_ready} -> {give_up, no_alternative};
+                        {ok, Next} when Reason =:= aborted ->
+                            %% Moving what was in flight off a target the edge
+                            %% itself has just taken out of rotation: bounded
+                            %% by what was in flight - one retry each, never a
+                            %% storm - so it doesn't spend the budget.
+                            {retry, Next};
+                        {ok, Next} ->
+                            case edge_proxy_health:allow_retry() of
+                                true -> {retry, Next};
+                                false ->
+                                    edge_proxy_metrics:inc(retry_budget_exhausted),
+                                    {give_up, budget}
+                            end
+                    end
+            end
+    end.
+
+connect_failure({connect, _}) -> true;
+connect_failure(_) -> false.
+
+%% Did the request possibly reach the instance? If not (the connection was
+%% never made) it can go anywhere; if it may have, only if repeating it is safe.
+safe_to_repeat({connect, _}, _Req) -> true;
+safe_to_repeat(Reason, _Req) when Reason =:= bad_request; Reason =:= bad_response -> false;
+safe_to_repeat(_, Req) ->
+    idempotent(cowboy_req:method(Req)) orelse cowboy_req:header(<<"idempotency-key">>, Req) =/= undefined.
+
+idempotent(<<"GET">>) -> true;
+idempotent(<<"HEAD">>) -> true;
+idempotent(<<"OPTIONS">>) -> true;
+idempotent(_) -> false.
+
+%% Small bodies are read before the request is sent, so that it can be sent
+%% again if the instance fails; bigger ones, and ones of unknown length, are
+%% streamed (and so can't be).
+prepare_body(Req) ->
+    case cowboy_req:has_body(Req) of
+        false -> {none, Req};
+        true ->
+            Limit = edge_proxy_config:get(body_buffer_limit),
+            case cowboy_req:body_length(Req) of
+                N when is_integer(N), N =< Limit -> read_all(Req, <<>>);
+                _ -> {stream, Req}
+            end
+    end.
+
+read_all(Req0, Acc) ->
+    case cowboy_req:read_body(Req0, #{length => 65536, period => 5000}) of
+        {ok, Data, Req} -> {{buffered, <<Acc/binary, Data/binary>>}, Req};
+        {more, Data, Req} -> read_all(Req, <<Acc/binary, Data/binary>>)
+    end.
+
+failure_name({connect, _}) -> connect;
+failure_name({send, _}) -> send;
+failure_name(Reason) when is_atom(Reason) -> Reason;
+failure_name(_) -> other.
 
 %% The instance said 101: the client gets its headers (plus a cookie pinning
 %% reconnects to this target, for WebSockets), and the connection is spliced.
@@ -105,9 +203,18 @@ headers_for_client(UpHeaders, Key, TargetId, Req) ->
            All -> [{<<"set-cookie">>, All}]
        end.
 
-failed(bad_request, Req) -> error_reply(400, <<"Bad Request\n">>, Req);
-failed(timeout, Req) -> error_reply(504, <<"Gateway Timeout\n">>, Req);
-failed(_, Req) -> error_reply(502, <<"Bad Gateway\n">>, Req).
+failed(bad_request, _, Req) -> error_reply(400, <<"Bad Request\n">>, Req);
+failed(timeout, Why, Req) -> error_reply(504, <<"Gateway Timeout", (note(Why))/binary>>, Req);
+failed(_, Why, Req) -> error_reply(502, <<"Bad Gateway", (note(Why))/binary>>, Req).
+
+%% Says why the request wasn't tried again - without saying where it went.
+note(not_safe) ->
+    <<": the instance failed after the request was sent, and repeating a request"
+      " that is not idempotent could do its work twice, so it was not retried\n">>;
+note(not_replayable) ->
+    <<": the instance failed, and the request body was streamed so it can't be sent again\n">>;
+note(budget) -> <<": the instance failed, and the retry budget is spent\n">>;
+note(_) -> <<"\n">>.
 
 %% ---------------------------------------------------------------- helpers
 

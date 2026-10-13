@@ -39,15 +39,36 @@ pub type Config {
     /// Signs the reconnect-affinity cookie; shared by all edges so a
     /// cookie works on whichever one a reconnect lands on.
     affinity_secret: Option(String),
+    /// Failover and timeout settings that were set in the environment, as
+    /// `#(name, value)` (see `tunables`); the rest keep their defaults.
+    tuning: List(#(String, Int)),
   )
 }
+
+/// The settings of docs/edge-failover.md §Configuration, by environment
+/// variable: name, and the setting it sets (`edge_proxy_config`).
+const tunables = [
+  #("GOOEY_EDGE_CONNECT_TIMEOUT_MS", "upstream_connect_timeout_ms"),
+  #("GOOEY_EDGE_BREAKER_FAILURES", "breaker_failures"),
+  #("GOOEY_EDGE_BREAKER_SUCCESSES", "breaker_successes"),
+  #("GOOEY_EDGE_BREAKER_COOLDOWN_MS", "breaker_cooldown_ms"),
+  #("GOOEY_EDGE_BREAKER_MAX_COOLDOWN_MS", "breaker_max_cooldown_ms"),
+  #("GOOEY_EDGE_PROBE_INTERVAL_MS", "probe_interval_ms"),
+  #("GOOEY_EDGE_PROBE_TIMEOUT_MS", "probe_timeout_ms"),
+  #("GOOEY_EDGE_MAX_ATTEMPTS", "max_attempts"),
+  #("GOOEY_EDGE_RETRY_BUDGET_PERCENT", "retry_budget_percent"),
+  #("GOOEY_EDGE_RETRY_BUDGET_MIN", "retry_budget_min"),
+  #("GOOEY_EDGE_BODY_BUFFER_LIMIT", "body_buffer_limit"),
+  #("GOOEY_EDGE_SLOW_START_MS", "slow_start_ms"),
+]
 
 /// `GOOEY_EDGE_HTTPS_PORT` (443), `GOOEY_EDGE_HTTP_PORT` (80),
 /// `GOOEY_CONTROL_PLANE_NODES` (comma-separated), `GOOEY_EDGE_METRICS_PORT`
 /// (unset: off), `GOOEY_EDGE_DRAIN_TIMEOUT_MS` (300000),
 /// `GOOEY_EDGE_UPGRADE_IDLE_MS` (600000), `GOOEY_EDGE_UPSTREAM_TIMEOUT_MS`
 /// (60000), `GOOEY_EDGE_RETRY_AFTER_SECONDS` (5),
-/// `GOOEY_EDGE_AFFINITY_SECRET` (random per edge when unset).
+/// `GOOEY_EDGE_AFFINITY_SECRET` (random per edge when unset), and the
+/// failover settings listed in `tunables` (docs/edge-failover.md).
 pub fn config_from_env() -> Config {
   Config(
     https_port: int_env("GOOEY_EDGE_HTTPS_PORT", 443),
@@ -66,6 +87,12 @@ pub fn config_from_env() -> Config {
     retry_after_seconds: int_env("GOOEY_EDGE_RETRY_AFTER_SECONDS", 5),
     affinity_secret: envoy.get("GOOEY_EDGE_AFFINITY_SECRET")
       |> option.from_result,
+    tuning: list.filter_map(tunables, fn(t) {
+      case envoy.get(t.0) |> result.try(int.parse) {
+        Ok(value) -> Ok(#(t.1, value))
+        Error(Nil) -> Error(Nil)
+      }
+    }),
   )
 }
 

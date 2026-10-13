@@ -8,6 +8,12 @@
 %%   gooey_edge_websockets_active{app,target}      open upgraded connections
 %%   gooey_edge_websockets_total{app,target}       ever opened
 %%   gooey_edge_websockets_closed_total{reason}    why they ended (going_away, idle, ...)
+%%   gooey_edge_upstream_failures_total{reason}    requests that failed at an instance, by kind
+%%   gooey_edge_retries_total{reason}              ...of which were tried on another target
+%%   gooey_edge_retry_budget_exhausted_total       retries not made because the budget was spent
+%%   gooey_edge_breaker_events_total{event}        opened, closed, probe_failed
+%%   gooey_edge_inflight_aborted_total             requests cut loose when their target left rotation
+%%   gooey_edge_targets_out_of_rotation            targets the edge's own breaker has open now
 %%   gooey_edge_routing_*                          the table's size, versions and lag
 %%   gooey_edge_pool_*                             upstream connection pool use
 -module(edge_proxy_metrics).
@@ -61,8 +67,22 @@ render() ->
                [{[{reason, atom_to_binary(R)}], V} || {{ws_closed, R}, V} <- Counters]),
         series(pool, "gooey_edge_pool_total", "counter",
                [{[{event, atom_to_binary(E)}], V} || {{pool, E}, V} <- Counters]),
+        series(upstream_failures, "gooey_edge_upstream_failures_total", "counter",
+               [{[{reason, atom_to_binary(R)}], V} || {{upstream_failure, R}, V} <- Counters]),
+        series(retries, "gooey_edge_retries_total", "counter",
+               [{[{reason, atom_to_binary(R)}], V} || {{retry, R}, V} <- Counters]),
+        series(budget, "gooey_edge_retry_budget_exhausted_total", "counter",
+               [{[], V} || {retry_budget_exhausted, V} <- Counters]),
+        series(breaker, "gooey_edge_breaker_events_total", "counter",
+               [{[{event, atom_to_binary(E)}], V} || {{breaker, E}, V} <- Counters]),
+        series(aborted, "gooey_edge_inflight_aborted_total", "counter",
+               [{[], V} || {{inflight_aborted}, V} <- Counters]),
+        gauge_line("gooey_edge_targets_out_of_rotation", [], length(open_targets())),
         routing()
     ]).
+
+open_targets() ->
+    try edge_proxy_health:open_targets() catch error:badarg -> [] end.
 
 routing() ->
     Groups = edge_proxy_table:groups(),

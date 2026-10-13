@@ -11,6 +11,7 @@ pub type TargetState {
   Starting
   Ready
   Draining
+  Unhealthy
 }
 
 /// A routing-table target, exactly as the control plane sends it

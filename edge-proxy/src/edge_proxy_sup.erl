@@ -19,6 +19,7 @@ init(Opts) ->
         #{id => metrics, start => {edge_proxy_metrics, start_link, []}},
         #{id => pool, start => {edge_proxy_pool, start_link, []}},
         #{id => conns, start => {edge_proxy_conns, start_link, []}},
+        #{id => health, start => {edge_proxy_health, start_link, []}},
         #{id => control,
           start => {edge_proxy_control, start_link, [maps:get(control_plane_nodes, Opts)]}},
         #{id => http,

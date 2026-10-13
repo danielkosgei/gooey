@@ -2,8 +2,9 @@
 //// routes with targets, and how two views differ - pure, no database.
 
 import control_plane/edge/routing.{
-  type Instance, DomainRoute, Draining, HostsChanged, Instance, Placement, Ready,
-  RouteGone, RouteSet, Starting, Target, View,
+  type Instance, DomainRoute, Draining, HostsChanged, Instance, NodeDraining,
+  NodeHealthy, NodeUnhealthy, Placement, Ready, RouteGone, RouteSet, Starting,
+  Target, Unhealthy, View,
 }
 import control_plane/persistence/instances
 import gleam/dict
@@ -20,7 +21,11 @@ fn instance(
   status: instances.InstanceStatus,
   release: Int,
 ) -> Instance {
-  Instance(app, id, "node-1", "10.100.0.1", status, release)
+  Instance(app, id, "node-1", "10.100.0.1", status, release, NodeHealthy)
+}
+
+fn on_node(i: Instance, health: routing.NodeHealth) -> Instance {
+  Instance(..i, node_health: health)
 }
 
 fn target(
@@ -58,6 +63,81 @@ pub fn instances_become_targets_in_the_state_the_scheduler_gave_them_test() {
       target("c", Draining, 1),
     ])
   assert dict.size(view.routes) == 1
+}
+
+pub fn a_running_instance_follows_its_nodes_health_test() {
+  let build = fn(health) {
+    routing.build(
+      [DomainRoute("shop.example.com", "shop", 8080)],
+      [
+        instance("shop", "run", instances.Running, 1) |> on_node(health),
+        // A starting or draining instance is that whatever its node's
+        // health: neither takes new connections anyway.
+        instance("shop", "boot", instances.Starting, 1) |> on_node(health),
+        instance("shop", "old", instances.Draining, 1) |> on_node(health),
+        // A stopped one isn't a target on any node.
+        instance("shop", "gone", instances.Stopped, 1) |> on_node(health),
+      ],
+      resolve,
+    )
+  }
+  let states = fn(view: routing.View) {
+    let assert Ok(targets) = dict.get(view.routes, #("shop", 8080))
+    list.map(targets, fn(t) { #(t.id, t.state) })
+  }
+
+  assert states(build(NodeHealthy))
+    == [#("run", Ready), #("boot", Starting), #("old", Draining)]
+  // Unreachable: nothing new goes there, and the edge moves what's in
+  // flight.
+  assert states(build(NodeUnhealthy))
+    == [#("run", Unhealthy), #("boot", Starting), #("old", Draining)]
+  // Being drained: no new connections; the ones it has finish.
+  assert states(build(NodeDraining))
+    == [#("run", Draining), #("boot", Starting), #("old", Draining)]
+}
+
+pub fn a_node_going_down_and_coming_back_is_two_route_updates_test() {
+  let host = [DomainRoute("shop.example.com", "shop", 8080)]
+  let build = fn(health) {
+    routing.build(
+      host,
+      [
+        instance("shop", "a", instances.Running, 1),
+        instance("shop", "b", instances.Running, 1) |> on_node(health),
+      ],
+      resolve,
+    )
+  }
+  let up = build(NodeHealthy)
+  let down = build(NodeUnhealthy)
+  assert routing.diff(up, down)
+    == [
+      RouteSet(#("shop", 8080), [
+        target("a", Ready, 1),
+        target("b", Unhealthy, 1),
+      ]),
+    ]
+  assert routing.diff(down, up)
+    == [
+      RouteSet(#("shop", 8080), [target("a", Ready, 1), target("b", Ready, 1)]),
+    ]
+  // Nothing about the target but its state moved: not a removal.
+  assert routing.diff(down, down) == []
+}
+
+/// A hot upgrade changes an instance's release, not its node's health: it
+/// must never look like a failure.
+pub fn a_hot_upgrade_is_never_an_unhealthy_target_test() {
+  let upgrading =
+    routing.build(
+      [DomainRoute("shop.example.com", "shop", 8080)],
+      [instance("shop", "a", instances.Running, 2)],
+      resolve,
+    )
+  let assert Ok([t]) = dict.get(upgrading.routes, #("shop", 8080))
+  assert t.state == Ready
+  assert t.release == 2
 }
 
 pub fn an_app_with_a_domain_but_no_instances_still_has_a_route_test() {

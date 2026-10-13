@@ -37,29 +37,67 @@ hop_by_hop() -> ?HOP_BY_HOP.
 
 %% =================================================== ordinary requests
 
-%% Proxies one request/response to `Target`. `{ok, Req}`: the response was
-%% sent (`{ok, Req, Status}`). `{{error, Reason}, Req}`: nothing was sent to the client, and the
-%% router answers (Reason: `{connect, _}`, `bad_request`, `timeout`,
-%% `bad_response`, `closed`).
+%% Proxies one request/response to `Target`. `{ok, Req, Status}`: the
+%% response was sent. `{{error, Reason}, Req}`: nothing was sent to the client,
+%% and the router answers or tries another target (Reason: `{connect, _}`,
+%% `{send, _}`, `timeout`, `closed`, `aborted` (the edge cut it: the target
+%% was taken out of rotation), `bad_request`, `bad_response`).
+%%
+%% `Ctx` carries the request's `body`: `none`; `{buffered, Data}` - read
+%% before the request was sent, so it can be sent again; or `stream` - read
+%% from the client as it is sent, which can't be repeated.
+%%
+%% What it learns about the *node* is reported to `edge_proxy_health`: a
+%% response (any status) is a success; refused, reset, closed before an
+%% answer and no answer in time are failures that count towards ejecting it.
 forward(Req0, Target, Ctx) ->
-    Mode = body_mode(Req0),
+    Body = maps:get(body, Ctx, stream),
+    Mode = case Body of
+        none -> none;
+        {buffered, <<>>} -> none;
+        {buffered, Data} -> {length, byte_size(Data)};
+        stream -> body_mode(Req0)
+    end,
     %% A reused connection can turn out dead only when it's written to. A
-    %% request that can't have had an effect and has no body to replay is
-    %% safe to send again on a new connection; anything else is not.
-    CanRetry = Mode =:= none andalso idempotent(cowboy_req:method(Req0)),
-    attempt(Req0, Target, Ctx, Mode, any, CanRetry).
+    %% request that can be sent again and can't have had an effect is safe
+    %% to send again on a new connection to the same target; anything else
+    %% is left to the router (which may try another target).
+    CanRetry = Body =/= stream andalso idempotent(cowboy_req:method(Req0)),
+    attempt(Req0, Target, Ctx#{body => Body}, Mode, any, CanRetry).
 
-attempt(Req0, #{host := Host, port := Port} = Target, Ctx, Mode, Which, CanRetry) ->
+attempt(Req0, #{id := Id, host := Host, port := Port} = Target, Ctx, Mode, Which, CanRetry) ->
     case edge_proxy_pool:checkout(Host, Port, edge_proxy_config:get(upstream_connect_timeout_ms), Which) of
-        {error, Reason} -> {{error, {connect, Reason}}, Req0};
+        {error, Reason} ->
+            edge_proxy_health:report_fail(Target),
+            {{error, {connect, Reason}}, Req0};
         {ok, Sock, Origin} ->
-            case exchange(Sock, Target, Req0, Ctx, Mode) of
-                {ok, Req1, Status} -> {ok, Req1, Status};
-                {error, Reason, Req1} ->
+            edge_proxy_health:inflight_start(Id, Sock),
+            Result = exchange(Sock, Target, Req0, Ctx, Mode),
+            edge_proxy_health:inflight_end(Id, Sock),
+            case Result of
+                {ok, Req1, Status} ->
+                    edge_proxy_health:report_ok(Id),
+                    {ok, Req1, Status};
+                {error, Reason0, Req1} ->
+                    %% A socket the edge itself closed - the target was taken
+                    %% out of rotation while this request waited on it - is not
+                    %% a failure of the node, and not a stale connection.
+                    Reason = case edge_proxy_health:take_aborted(Sock) of
+                        true -> aborted;
+                        false -> Reason0
+                    end,
                     edge_proxy_pool:discard(Sock),
-                    case Origin =:= reused andalso CanRetry andalso retryable(Reason) of
+                    %% (Not if the target has just been taken out of rotation:
+                    %% that is what cut this connection.)
+                    case Origin =:= reused andalso CanRetry andalso retryable(Reason)
+                         andalso edge_proxy_health:routable(Id) of
                         true -> attempt(Req1, Target, Ctx, Mode, fresh, false);
-                        false -> {{error, Reason}, Req1}
+                        false ->
+                            case node_failure(Reason, Origin) of
+                                true -> edge_proxy_health:report_fail(Target);
+                                false -> ok
+                            end,
+                            {{error, Reason}, Req1}
                     end
             end
     end.
@@ -69,6 +107,16 @@ attempt(Req0, #{host := Host, port := Port} = Target, Ctx, Mode, Which, CanRetry
 retryable(closed) -> true;
 retryable({send, _}) -> true;
 retryable(_) -> false.
+
+%% Does this say something about the node? A refused connection or no answer
+%% does. A connection that was closed or failed to send is only evidence if
+%% it was a new one: an old pooled connection may simply have been closed
+%% while idle.
+node_failure({connect, _}, _) -> true;
+node_failure(timeout, _) -> true;
+node_failure(closed, new) -> true;
+node_failure({send, _}, new) -> true;
+node_failure(_, _) -> false.
 
 idempotent(<<"GET">>) -> true;
 idempotent(<<"HEAD">>) -> true;
@@ -82,7 +130,7 @@ exchange(Sock, Target, Req0, Ctx, Mode) ->
             case gen_tcp:send(Sock, Head) of
                 {error, Reason} -> {error, {send, Reason}, Req0};
                 ok ->
-                    case send_body(Req0, Sock, Mode) of
+                    case send_body(Req0, Sock, Mode, maps:get(body, Ctx, stream)) of
                         {error, Reason, Req1} -> {error, {send, Reason}, Req1};
                         {ok, Req1} -> response(Sock, Target, Req1, Ctx)
                     end
@@ -199,14 +247,21 @@ has_token(Name, Token, Headers) ->
         N =:= Name andalso lists:member(Token, [string:lowercase(T) || T <- tokens(V)])
     end, Headers).
 
-send_body(Req, _Sock, none) -> {ok, Req};
-send_body(Req0, Sock, Mode) ->
+send_body(Req, _Sock, none, _) -> {ok, Req};
+send_body(Req, Sock, _Mode, {buffered, Data}) ->
+    case gen_tcp:send(Sock, Data) of
+        ok -> {ok, Req};
+        {error, Reason} -> {error, Reason, Req}
+    end;
+send_body(Req, Sock, Mode, stream) -> stream_body(Req, Sock, Mode).
+
+stream_body(Req0, Sock, Mode) ->
     case cowboy_req:read_body(Req0, #{length => ?CHUNK, period => 30000}) of
         {Status, Data, Req1} when Status =:= ok; Status =:= more ->
             Fin = Status =:= ok,
             case write_piece(Sock, Mode, Data, Fin) of
                 ok when Fin -> {ok, Req1};
-                ok -> send_body(Req1, Sock, Mode);
+                ok -> stream_body(Req1, Sock, Mode);
                 {error, Reason} -> {error, Reason, Req1}
             end
     end.
@@ -446,33 +501,43 @@ wait_for_client(Pid, Waited) ->
 %%       caller) and the instance's headers for the client;
 %%   `{ok, Req, Status}`  anything else is an ordinary response, relayed as such;
 %%   `{{error, Reason}, Req}`  as for `forward/3`.
-tunnel(Req0, #{host := Host, port := Port}, Ctx) ->
+tunnel(Req0, #{host := Host, port := Port} = Target, Ctx) ->
     Addr = case inet:parse_address(binary_to_list(Host)) of
         {ok, Ip} -> Ip;
         {error, _} -> binary_to_list(Host)
     end,
     case gen_tcp:connect(Addr, Port, [binary, {active, false}, {packet, raw}, {nodelay, true}],
                          edge_proxy_config:get(upstream_connect_timeout_ms)) of
-        {error, Reason} -> {{error, {connect, Reason}}, Req0};
+        {error, Reason} ->
+            edge_proxy_health:report_fail(Target),
+            {{error, {connect, Reason}}, Req0};
         {ok, Sock} ->
             case request_head(Req0, Ctx, none, tunnel) of
                 {error, Reason} -> gen_tcp:close(Sock), {{error, Reason}, Req0};
                 Head ->
                     case gen_tcp:send(Sock, Head) of
                         {error, Reason} -> gen_tcp:close(Sock), {{error, {send, Reason}}, Req0};
-                        ok -> tunnel_response(Sock, Req0, Ctx)
+                        ok -> tunnel_response(Sock, Target, Req0, Ctx)
                     end
             end
     end.
 
-tunnel_response(Sock, Req0, Ctx) ->
+tunnel_response(Sock, Target, Req0, Ctx) ->
     case read_head(Sock, edge_proxy_config:get(upstream_timeout_ms)) of
-        {error, Reason} -> gen_tcp:close(Sock), {{error, Reason}, Req0};
+        {error, Reason} ->
+            gen_tcp:close(Sock),
+            case node_failure(Reason, new) of
+                true -> edge_proxy_health:report_fail(Target);
+                false -> ok
+            end,
+            {{error, Reason}, Req0};
         {ok, _Version, 101, Headers} ->
+            edge_proxy_health:report_ok(maps:get(id, Target)),
             %% Whatever the instance sent right after its 101 head stays in
             %% the socket's buffer and is read by the splice.
             {switch, Headers, Sock};
         {ok, _Version, Status, Headers} ->
+            edge_proxy_health:report_ok(maps:get(id, Target)),
             Framing = framing(cowboy_req:method(Req0), Status, Headers),
             Req1 = start_reply(Req0, Status, Headers, Framing, Ctx),
             case copy_body(Sock, Req1, Framing) of

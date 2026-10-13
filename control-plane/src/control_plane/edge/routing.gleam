@@ -11,8 +11,12 @@
 ////               traffic yet
 ////   `Ready`     it is running (the scheduler's health check passed): it
 ////               takes new connections
-////   `Draining`  a newer release took over - it takes no new connections;
-////               the ones it has are left to finish
+////   `Draining`  a newer release took over - or its node is being drained -
+////               it takes no new connections; the ones it has are left to
+////               finish
+////   `Unhealthy` its node is reported unreachable: nothing new goes to it,
+////               what is in flight on it is moved elsewhere where it safely
+////               can be, and it comes back (slowly) when the node does
 ////
 //// An instance that has stopped or failed isn't a target at all.
 ////
@@ -33,6 +37,18 @@ pub type TargetState {
   Starting
   Ready
   Draining
+  Unhealthy
+}
+
+/// What the control plane knows of a node's health, for routing.
+pub type NodeHealth {
+  /// Connected and answering.
+  NodeHealthy
+  /// Alive but being emptied (an operator's drain, or decommissioning): it
+  /// takes no new connections, and the ones it has finish.
+  NodeDraining
+  /// Not reachable from the control plane.
+  NodeUnhealthy
 }
 
 /// One instance of an app, as the edge sees it. `host` and `port` are
@@ -77,6 +93,7 @@ pub type Instance {
     mesh_ip: String,
     status: instances.InstanceStatus,
     release: Int,
+    node_health: NodeHealth,
   )
 }
 
@@ -119,7 +136,7 @@ fn targets(
   resolve: Resolve,
 ) -> List(Target) {
   list.filter_map(live, fn(i) {
-    case i.app_id == app_id, target_state(i.status) {
+    case i.app_id == app_id, target_state(i.status, i.node_health) {
       True, Some(state) -> {
         let #(host, target_port) =
           resolve(Placement(i.node_id, i.id, i.mesh_ip, port))
@@ -130,13 +147,23 @@ fn targets(
   })
 }
 
-/// An instance that is stopped or has failed isn't a target.
-fn target_state(status: instances.InstanceStatus) -> Option(TargetState) {
-  case status {
-    instances.Starting -> Some(Starting)
-    instances.Running -> Some(Ready)
-    instances.Draining -> Some(Draining)
-    instances.Stopped | instances.Failed -> None
+/// An instance that is stopped or has failed isn't a target. A running one
+/// is `Ready` only if its node is healthy: on an unreachable node it is
+/// `Unhealthy`, on one being drained it is `Draining`. (A starting or
+/// draining instance is that whatever its node's health: neither takes new
+/// connections anyway, and a hot upgrade - which changes an instance's
+/// release, not its node's health - is not a reason to move traffic.)
+fn target_state(
+  status: instances.InstanceStatus,
+  node: NodeHealth,
+) -> Option(TargetState) {
+  case status, node {
+    instances.Starting, _ -> Some(Starting)
+    instances.Draining, _ -> Some(Draining)
+    instances.Running, NodeHealthy -> Some(Ready)
+    instances.Running, NodeDraining -> Some(Draining)
+    instances.Running, NodeUnhealthy -> Some(Unhealthy)
+    instances.Stopped, _ | instances.Failed, _ -> None
   }
 }
 
