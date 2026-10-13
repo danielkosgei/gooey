@@ -44,6 +44,7 @@ pub fn load(
         mesh_ip: row.mesh_ip,
         status: instance_status(row.status),
         release: row.release_version,
+        node_health: node_health(row.node_health, row.node_decommissioned_at),
       )
     }),
   ))
@@ -56,5 +57,20 @@ fn instance_status(status: sql.InstanceStatus) -> instances.InstanceStatus {
     sql.Draining -> instances.Draining
     sql.Stopped -> instances.Stopped
     sql.Crashed -> instances.Failed
+  }
+}
+
+/// A node is unhealthy if it is unreachable (whatever else is true of it);
+/// otherwise draining if it has been marked degraded - the operator's way of
+/// saying "stop sending it new work" - or decommissioned; otherwise healthy.
+fn node_health(
+  health: sql.NodeHealthStatus,
+  decommissioned_at: option.Option(a),
+) -> routing.NodeHealth {
+  case health, decommissioned_at {
+    sql.Unreachable, _ -> routing.NodeUnhealthy
+    _, Some(_) -> routing.NodeDraining
+    sql.Degraded, None -> routing.NodeDraining
+    sql.Healthy, None -> routing.NodeHealthy
   }
 }

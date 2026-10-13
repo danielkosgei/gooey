@@ -18,7 +18,8 @@
 -module(edge_proxy_conns).
 -behaviour(gen_server).
 
--export([start_link/0, register/3, count/1, target_draining/2, target_removed/2]).
+-export([start_link/0, register/3, count/1, target_draining/2, target_removed/2,
+         target_undrained/1, going_away_all/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 -define(TABLE, edge_proxy_conns_by_target).
@@ -44,6 +45,16 @@ count(TargetId) -> length(ets:lookup(?TABLE, TargetId)).
 %% The routing table moved `Target` to draining.
 target_draining(Key, Target) -> gen_server:cast(?MODULE, {draining, Key, Target}).
 
+%% `Target` is serving again (a node that was draining is healthy): its drain
+%% is called off.
+target_undrained(TargetId) -> gen_server:cast(?MODULE, {undrained, TargetId}).
+
+%% Tell every upgraded connection on a target to go away (close, 1001)
+%% without forgetting the target: it is unhealthy, not gone.
+going_away_all(TargetId) ->
+    [Pid ! going_away || {_, Pid} <- ets:lookup(?TABLE, TargetId)],
+    ok.
+
 %% The control plane no longer lists `Target` (its instance stopped).
 target_removed(Key, Target) -> gen_server:cast(?MODULE, {removed, Key, Target}).
 
@@ -68,6 +79,8 @@ handle_cast({draining, Key, #{id := Id} = Target}, #state{draining = D} = S) ->
             Entry = #{key => Key, target => Target, deadline => now_ms() + Timeout},
             {noreply, S#state{draining = D#{Id => Entry}}}
     end;
+handle_cast({undrained, Id}, #state{draining = D} = S) ->
+    {noreply, S#state{draining = maps:remove(Id, D)}};
 handle_cast({removed, Key, #{id := Id} = Target}, S) ->
     %% Gone from the control plane: nothing is left to serve them.
     going_away(Id),

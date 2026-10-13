@@ -421,6 +421,8 @@ fn create_fixture(conn: pog.Connection, suffix: String) -> Fixture {
       "cookie",
       51_820,
     )
+  // A new node is `unreachable` until it connects: this one has.
+  let assert Ok(_) = nodes.update_health(conn, node.id, nodes.Healthy)
   let assert Ok(release) =
     releases.create(conn, app.id, "pending", releases.Cold, uuid.v4())
   let assert Ok(release) =

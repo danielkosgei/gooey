@@ -122,19 +122,36 @@ handle_transitions(Transitions) ->
     lists:foreach(fun
         ({Key, {state, From, #{state := To} = T}}) ->
             logger:info("edge: target ~ts ~p -> ~p (~ts)", [maps:get(id, T), From, To, route(Key)]),
-            case To of
-                draining -> edge_proxy_conns:target_draining(Key, T);
-                _ -> ok
-            end;
+            state_change(Key, From, To, T);
         ({Key, {added, T}}) ->
             logger:info("edge: target ~ts added, ~p (~ts)", [maps:get(id, T), maps:get(state, T), route(Key)]);
         ({Key, {removed, T}}) ->
             logger:info("edge: target ~ts removed (~ts)", [maps:get(id, T), route(Key)]),
+            edge_proxy_health:forget(maps:get(id, T)),
             edge_proxy_conns:target_removed(Key, T);
         ({Key, {updated, T}}) ->
             logger:info("edge: target ~ts updated, release ~p (~ts)",
                         [maps:get(id, T), maps:get(release, T), route(Key)])
     end, Transitions).
+
+%% What moving between states means beyond the table itself:
+%%   - draining: no new connections; its upgraded ones are tracked and
+%%     eventually closed (edge_proxy_conns);
+%%   - unhealthy (the control plane says so): whatever is in flight on it is
+%%     aborted so it fails over at once, idle connections are closed, upgraded
+%%     ones told to reconnect (edge_proxy_health:eject);
+%%   - ready again after being unhealthy: slow start; ready again after being
+%%     drained: the drain is off.
+state_change(Key, _From, draining, T) ->
+    edge_proxy_conns:target_draining(Key, T);
+state_change(_Key, _From, unhealthy, T) ->
+    edge_proxy_health:eject(T);
+state_change(_Key, unhealthy, ready, #{id := Id}) ->
+    edge_proxy_health:rejoin(Id);
+state_change(_Key, draining, ready, #{id := Id}) ->
+    edge_proxy_conns:target_undrained(Id);
+state_change(_, _, _, _) ->
+    ok.
 
 route({AppId, Port}) -> io_lib:format("~ts:~b", [AppId, Port]).
 

@@ -3019,12 +3019,15 @@ pub type ListRoutableInstancesRow {
     mesh_ip: String,
     status: InstanceStatus,
     release_version: Int,
+    node_health: NodeHealthStatus,
+    node_decommissioned_at: Option(Timestamp),
   )
 }
 
 /// The instances the edge may route to or must keep track of: every instance
 /// that is starting, running or draining, of an app that has a domain, with
-/// the node it runs on and the version of the release it runs. Oldest first,
+/// the node it runs on (and that node's health) and the version of the release
+/// it runs. Oldest first,
 /// so the order of an app's targets is stable.
 ///
 /// > 🐿️ This function was generated automatically using v4.7.0 of
@@ -3040,6 +3043,11 @@ pub fn list_routable_instances(
     use mesh_ip <- decode.field(3, decode.string)
     use status <- decode.field(4, instance_status_decoder())
     use release_version <- decode.field(5, decode.int)
+    use node_health <- decode.field(6, node_health_status_decoder())
+    use node_decommissioned_at <- decode.field(
+      7,
+      decode.optional(pog.timestamp_decoder()),
+    )
     decode.success(ListRoutableInstancesRow(
       app_id:,
       instance_id:,
@@ -3047,15 +3055,19 @@ pub fn list_routable_instances(
       mesh_ip:,
       status:,
       release_version:,
+      node_health:,
+      node_decommissioned_at:,
     ))
   }
 
   "-- The instances the edge may route to or must keep track of: every instance
 -- that is starting, running or draining, of an app that has a domain, with
--- the node it runs on and the version of the release it runs. Oldest first,
+-- the node it runs on (and that node's health) and the version of the release
+-- it runs. Oldest first,
 -- so the order of an app's targets is stable.
 select p.app_id, i.id as instance_id, i.node_id, n.mesh_ip, i.status,
-       r.version as release_version
+       r.version as release_version, n.health_status as node_health,
+       n.decommissioned_at as node_decommissioned_at
 from instances i
 join placements p on p.id = i.placement_id
 join nodes n on n.id = i.node_id

@@ -121,7 +121,7 @@ A cowboy middleware, the only one. Over HTTP/1.1 and HTTP/2 alike:
 | 404 | No app has the host | " |
 | 421 | The connection's certificate doesn't cover the host | " |
 | 503 | The app exists, no ready target (`Retry-After`, 5 s) | " |
-| 502 | The instance refused the connection, hung up, or sent garbage | no address, port, instance or mesh IP |
+| 502 | The instance refused the connection, hung up, or sent garbage - and the request couldn't be tried elsewhere | no address, port, instance or mesh IP; says why it was not retried |
 | 504 | The instance didn't answer within the timeout (60 s) | " |
 
 Every response carries an `X-Request-Id` made by the edge.
@@ -135,8 +135,12 @@ without touching the request path**. Today's: a valid affinity pin (§6) if
 its target is ready, otherwise round-robin over the ready targets, with an
 atomic counter per route.
 
-Only `ready` targets are candidates. This is what makes a deploy safe:
-`starting` is not up yet, and `draining` takes no new connections.
+Only `ready` targets are candidates, and only those the edge's own breaker
+still lets traffic go to (`docs/edge-failover.md` §3), and not ones this
+request already failed on. This is what makes a deploy safe - `starting` is not
+up yet, `draining` takes no new connections - and what makes a bad node safe:
+`unhealthy` takes nothing. A target that has just rejoined takes only a growing
+share (slow start).
 
 ## 5. Forwarding (`edge_proxy_upstream`, `edge_proxy_pool`)
 
@@ -157,7 +161,9 @@ HTTP/1.1, over **pooled, kept-alive connections**.
   connection the instance closed while idle is detected *before* a request
   is written to it; a reused connection that fails with a `GET`/`HEAD`/
   `OPTIONS` and no body is retried once on a fresh one; anything else
-  isn't (the instance may have acted on it). Up to 64 idle per target, 30 s
+  isn't (the instance may have acted on it). A request that fails at an
+  instance may also be tried on *another* one, within strict rules
+  (`docs/edge-failover.md` §4). Up to 64 idle per target, 30 s
   idle. A target dropped from the table has its idle connections closed.
 - **Headers.** Overwritten, never appended: `X-Forwarded-For` (the client's
   address), `X-Forwarded-Proto: https`, `X-Forwarded-Host`, `X-Request-Id`,
@@ -253,6 +259,7 @@ and instances), `GET /metrics`:
 | `gooey_edge_routing_targets{app,state}` | targets per state |
 | `gooey_edge_routing_sync_age_seconds` | time since the table was last updated or confirmed - **the lag**: it should never exceed the 30 s resync |
 | `gooey_edge_pool_total{event}` | `connect`, `reuse`, `park`, `stale`, `expired`, `orphaned` |
+| failover series | retries, breaker events, in-flight aborts: `docs/edge-failover.md` §7 |
 
 ## 9. Configuration
 
@@ -338,9 +345,7 @@ tests drive the same database transitions those deploys make.
   app that boots slowly after the VM reports running gets a 502 for its first
   requests. The place for it is the scheduler's health check (a TCP/HTTP
   probe of the app's port), not the edge.
-- **Health-aware failover** is the next task. The hooks: the selection policy
-  (§4) and the retry-once logic in `edge_proxy_upstream`; nothing is ejected or
-  retried on another target today.
+- **Health-aware failover** is built: `docs/edge-failover.md`.
 - **Draining instances are never stopped** by the control plane yet; the edge
   handles that (§6) but the VMs sit there.
 - **No load awareness**: round-robin, not least-connections. (Requests in

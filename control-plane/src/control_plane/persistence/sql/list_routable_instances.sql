@@ -1,9 +1,11 @@
 -- The instances the edge may route to or must keep track of: every instance
 -- that is starting, running or draining, of an app that has a domain, with
--- the node it runs on and the version of the release it runs. Oldest first,
+-- the node it runs on (and that node's health) and the version of the release
+-- it runs. Oldest first,
 -- so the order of an app's targets is stable.
 select p.app_id, i.id as instance_id, i.node_id, n.mesh_ip, i.status,
-       r.version as release_version
+       r.version as release_version, n.health_status as node_health,
+       n.decommissioned_at as node_decommissioned_at
 from instances i
 join placements p on p.id = i.placement_id
 join nodes n on n.id = i.node_id

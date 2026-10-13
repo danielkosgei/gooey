@@ -14,7 +14,9 @@
          start_app/2, stop_app/1, set_app_mode/2, app_requests/1, app_connections/1,
          get/6, hammer/4, hammer_stop/1, ws_open/5, ws_send/2, ws_recv/2, ws_close/1,
          ws_down/2, now_ms/0, metric/1, soak_seconds/0, sleep_until/2,
-         reset_ports/0, register_port/2, lookup_port/1, stamp/1]).
+         reset_ports/0, register_port/2, lookup_port/1, stamp/1,
+         open_loop/7, open_loop_stop/1, pause_app/1, resume_app/1, metric_sum/1,
+         metric2/2, breaker_state/1, group_counts/1]).
 
 %% ============================================================ fake apps
 
@@ -32,7 +34,47 @@ start_app(AppId, InstanceId) ->
     State = #{app => AppId, instance => InstanceId, owner => self(), tab => Tab},
     Pid = spawn(fun() -> accept_loop(L, State) end),
     ok = gen_tcp:controlling_process(L, Pid),
+    ets:insert(Tab, [{port, Port}, {acceptor, Pid}, {state, State}]),
     {<<"127.0.0.1">>, Port, {Pid, Tab}}.
+
+%% The instance goes away - its port stops answering and every open
+%% connection breaks - but can come back on the same port (`resume_app/1`):
+%% a node that was down and is up again.
+pause_app({_, Tab} = App) ->
+    exit(ets:lookup_element(Tab, acceptor, 2), kill),
+    [exit(C, kill) || {{conn, C}} <- ets:tab2list(Tab)],
+    ets:match_delete(Tab, {{conn, '_'}}),
+    timer:sleep(50),
+    _ = App,
+    nil.
+
+resume_app({_, Tab}) ->
+    Port = ets:lookup_element(Tab, port, 2),
+    State = ets:lookup_element(Tab, state, 2),
+    {ok, L} = gen_tcp:listen(Port, [binary, {active, false}, {reuseaddr, true}, {backlog, 512}]),
+    Pid = spawn(fun() -> accept_loop(L, State) end),
+    ok = gen_tcp:controlling_process(L, Pid),
+    ets:insert(Tab, {acceptor, Pid}),
+    nil.
+
+%% An address that accepts no connections and drops the rest: the listen queue
+%% is full and nothing is ever accepted, so a new connect gets no answer - what
+%% a stopped VM or a partitioned node looks like to a connect. `{Host, Port}`.
+start_blackhole() ->
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {backlog, 0}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(L),
+    %% Fill the queue where the platform lets a connect through at all (on
+    %% some, even the first connect is left hanging - which is the point).
+    Fillers = lists:flatmap(fun(_) ->
+        case gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 300) of
+            {ok, S} -> [S];
+            {error, _} -> []
+        end
+    end, lists:seq(1, 2)),
+    Holder = spawn(fun() -> _ = {L, Fillers}, timer:sleep(infinity) end),
+    ok = gen_tcp:controlling_process(L, Holder),
+    [gen_tcp:controlling_process(S, Holder) || S <- Fillers],
+    {<<"127.0.0.1">>, Port}.
 
 %% The instance dies: it stops accepting and every open connection to it
 %% breaks.
@@ -75,9 +117,18 @@ app_conn(S, #{tab := Tab} = State) ->
             Head = iolist_to_binary([method_bin(Method), <<" ">>, Path, <<" HTTP/1.1\r\n">>,
                 [[N, <<": ">>, V, <<"\r\n">>] || {N, V} <- Headers]]),
             maps:get(owner, State) ! {upstream_request, maps:get(instance, State), Head},
-            case app_dispatch(S, State, method_bin(Method), Path, Version, Headers, Body) of
-                keep -> app_conn(S, State);
-                close -> gen_tcp:close(S)
+            case ets:lookup_element(Tab, mode, 2) of
+                %% Reads the request and says nothing: a node that has stopped
+                %% answering (a paused VM) with its connections still open.
+                hang -> timer:sleep(infinity);
+                %% Reads the request and hangs up: a node that died with the
+                %% request in hand.
+                reset -> gen_tcp:close(S);
+                _ ->
+                    case app_dispatch(S, State, method_bin(Method), Path, Version, Headers, Body) of
+                        keep -> app_conn(S, State);
+                        close -> gen_tcp:close(S)
+                    end
             end;
         _ -> gen_tcp:close(S)
     end.
@@ -591,6 +642,125 @@ is_down(_) -> false.
 hammer_stop(Pids) ->
     [P ! {stop, self()} || P <- Pids],
     lists:sort(lists:append([receive {hammered, P, R} -> R after 30000 -> [] end || P <- Pids])).
+
+%% ================================================== the failover test rig
+
+%% Requests at a steady `Rps` - an open loop: `Workers` processes, each holding
+%% a connection per host and sending on a timetable (not "as soon as the last
+%% answer came"), so a node that stalls doesn't also slow the load. One request
+%% in `PostEvery` is a POST (not idempotent, with a small body); the rest GET.
+%% Every request is recorded as
+%% `{StartedMs, Method, Status, Instance, DurationMs}`; a request that got no
+%% answer at all has status 0.
+open_loop(Port, Hosts, Workers, Rps, PostEvery, Protocol, Path) ->
+    {ok, _} = application:ensure_all_started(gun),
+    P = case Protocol of <<"http2">> -> http2; _ -> http end,
+    Period = max(1, round(Workers * 1000 / Rps)),
+    T0 = erlang:monotonic_time(millisecond),
+    [spawn_link(fun() -> loop_worker(Port, Hosts, P, N, Period, T0 + N * (Period div Workers), PostEvery, Path, 0, #{}, []) end)
+     || N <- lists:seq(0, Workers - 1)].
+
+loop_worker(Port, Hosts, Protocol, N, Period, Next, PostEvery, Path, K, Conns, Acc) ->
+    receive
+        {stop, From} ->
+            [gun:close(C) || C <- maps:values(Conns)],
+            From ! {looped, self(), lists:reverse(Acc)}
+    after 0 ->
+        Now = erlang:monotonic_time(millisecond),
+        case Next - Now of
+            Wait when Wait > 0 -> timer:sleep(min(Wait, 20)),
+                loop_worker(Port, Hosts, Protocol, N, Period, Next, PostEvery, Path, K, Conns, Acc);
+            _ ->
+                Host = lists:nth((N + K) rem length(Hosts) + 1, Hosts),
+                {Conn, Conns1} = case maps:find(Host, Conns) of
+                    {ok, C} -> {C, Conns};
+                    error -> {ok, C} = open_gun(Port, Host, Protocol), {C, Conns#{Host => C}}
+                end,
+                Post = (K + N) rem PostEvery =:= 0,
+                Started = erlang:monotonic_time(millisecond),
+                {Rec, Conns2} = loop_request(Conn, Port, Host, Protocol, Post, Path, Started, Conns1),
+                loop_worker(Port, Hosts, Protocol, N, Period, Next + Period, PostEvery, Path, K + 1, Conns2, [Rec | Acc])
+        end
+    end.
+
+loop_request(Conn, Port, Host, Protocol, Post, Path, Started, Conns) ->
+    case do_request(Conn, Host, Post, Path) of
+        {ok, Status, Inst} -> {rec(Started, Post, Status, Inst), Conns};
+        {error, Reason} ->
+            case is_down(Reason) of
+                true ->
+                    %% The edge closed the connection (a graceful keep-alive
+                    %% limit, say): reconnect and ask again, as a client would.
+                    gen_tcp_safe_close(Conn),
+                    {ok, C2} = open_gun(Port, Host, Protocol),
+                    case do_request(C2, Host, Post, Path) of
+                        {ok, Status, Inst} -> {rec(Started, Post, Status, Inst), Conns#{Host => C2}};
+                        {error, R2} -> {rec(Started, Post, 0, R2), Conns#{Host => C2}}
+                    end;
+                false -> {rec(Started, Post, 0, Reason), Conns}
+            end
+    end.
+
+gen_tcp_safe_close(Conn) -> try gun:close(Conn) catch _:_ -> ok end, ok.
+
+rec(Started, Post, Status, Inst) ->
+    {Started, case Post of true -> <<"POST">>; false -> <<"GET">> end, Status, Inst,
+     erlang:monotonic_time(millisecond) - Started}.
+
+do_request(Conn, Host, Post, Path) ->
+    Ref = case Post of
+        true -> gun:request(Conn, <<"POST">>, Path, [{<<"host">>, Host}], <<"payload">>);
+        false -> gun:get(Conn, Path, [{<<"host">>, Host}])
+    end,
+    case collect(Conn, Ref, 20000) of
+        {ok, Status, Headers, _} ->
+            Inst = case lists:keyfind(<<"x-instance-id">>, 1, Headers) of {_, I} -> I; false -> <<>> end,
+            {ok, Status, Inst};
+        {error, Reason} -> {error, Reason}
+    end.
+
+open_loop_stop(Pids) ->
+    [P ! {stop, self()} || P <- Pids],
+    lists:sort(lists:append([receive {looped, P, R} -> R after 60000 -> [] end || P <- Pids])).
+
+now_ms_() -> erlang:monotonic_time(millisecond).
+
+%% ------------------------------------------------ what the edge recorded
+
+%% Sum of every counter whose key is `{Tag, ...}` or `Tag`.
+metric_sum(Tag) when is_binary(Tag) ->
+    A = binary_to_atom(Tag),
+    ets:foldl(fun({{K, _}, V}, Acc) when K =:= A -> Acc + V;
+                 ({{K, _, _}, V}, Acc) when K =:= A -> Acc + V;
+                 ({K, V}, Acc) when K =:= A -> Acc + V;
+                 ({{K}, V}, Acc) when K =:= A -> Acc + V;
+                 (_, Acc) -> Acc end, 0, edge_proxy_metrics).
+
+breaker_state(Id) ->
+    case edge_proxy_health:state(Id) of
+        open -> <<"open">>;
+        closed -> <<"closed">>;
+        {failing, N} -> <<"failing:", (integer_to_binary(N))/binary>>
+    end.
+
+%% Straight at the breaker, as the request path would (`Target`: the wire tuple).
+breaker_report_fail({target, Id, Node, Host, Port, _, _}) ->
+    edge_proxy_health:report_fail(#{id => Id, host => Host, port => Port, node => Node}),
+    sync_health().
+breaker_report_ok(Id) -> edge_proxy_health:report_ok(Id), sync_health().
+sync_health() -> _ = sys:get_state(edge_proxy_health), nil.
+
+%% Asks the retry budget for `N` retries in a row: how many were granted.
+allow_retry_n(N) -> length([x || _ <- lists:seq(1, N), edge_proxy_health:allow_retry()]).
+note_requests(N) -> [edge_proxy_health:note_request() || _ <- lists:seq(1, N)], nil.
+
+inflight_count(Id) -> length(ets:lookup(edge_proxy_inflight, Id)).
+
+%% `Groups`: a map of key -> list; `[{Key, Length}]`, by key.
+group_counts(Groups) ->
+    lists:sort([{K, length(V)} || {K, V} <- maps:to_list(Groups)]).
+
+metric2(Tag, Sub) -> edge_proxy_metrics:get({binary_to_atom(Tag), binary_to_atom(Sub)}).
 
 %% ========================================================== this test's own
 

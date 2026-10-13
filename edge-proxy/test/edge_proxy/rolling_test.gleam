@@ -62,13 +62,16 @@ pub fn a_rolling_cold_deploy_under_load_drops_nothing_test() {
     // They become healthy: the scheduler marks them running.
     set_normal(app_new1)
     set_normal(app_new2)
+    // Read before the push: a request that started before it began can't have
+    // seen the new instances as ready, but one that started while it was
+    // being applied might have (and rightly so).
+    let ready_at = now_ms()
     push_group(support.epoch, "shop", 8080, 3, [
       shop_old1,
       shop_old2,
       Target(..new1, state: Ready),
       Target(..new2, state: Ready),
     ])
-    let ready_at = now_ms()
     sleep(400)
 
     // Cutover: the old instances are told to drain...
@@ -118,10 +121,12 @@ fn check(samples: List(Sample), ready_at: Int, drain_at: Int) -> Nil {
   assert early_new == []
 
   // Once the old instances were told to drain, no request that started
-  // after that went to them.
+  // after that went to them. (Timestamps are milliseconds: one taken in the
+  // very millisecond of the drain may have been taken just before it landed,
+  // so the margin.)
   let late_old =
     list.filter(samples, fn(s) {
-      s.0 >= drain_at && string.contains(s.3, "shop-old")
+      s.0 > drain_at + 5 && string.contains(s.3, "shop-old")
     })
   assert late_old == []
 

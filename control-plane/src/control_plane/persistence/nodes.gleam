@@ -4,6 +4,7 @@
 import control_plane/persistence/error.{type PersistenceError}
 import control_plane/persistence/ids.{type NodeId, type RegionId, NodeId}
 import control_plane/persistence/regions.{type Region}
+import control_plane/persistence/routing_signal
 import control_plane/persistence/sql
 import control_plane/wireguard
 import gleam/list
@@ -117,13 +118,19 @@ pub fn list_all(db: pog.Connection) -> Result(List(Node), PersistenceError) {
   }
 }
 
+/// Records a node's health. What the edges route by: it rings their doorbell
+/// (`routing_signal`), so an unreachable node is out of rotation within a
+/// moment.
 pub fn update_health(
   db: pog.Connection,
   id: NodeId,
   health_status: HealthStatus,
 ) -> Result(Node, PersistenceError) {
   case sql.update_node_health(db, id.uuid, to_sql_health(health_status)) {
-    Ok(pog.Returned(_, [row])) -> Ok(from_update_row(row))
+    Ok(pog.Returned(_, [row])) -> {
+      routing_signal.ring()
+      Ok(from_update_row(row))
+    }
     Ok(pog.Returned(_, [])) -> Error(error.NotFound)
     Ok(_) -> Error(error.Other("expected at most one row"))
     Error(err) -> Error(error.from_query_error(err))

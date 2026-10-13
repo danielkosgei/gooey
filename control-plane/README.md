@@ -100,6 +100,10 @@ supervision tree a stable shape before real behaviour lands.
   forwarding over pooled connections, sticky WebSockets, and how cold
   rolling deploys, hot upgrades and rollbacks play out (verified under
   load).
+- [`docs/edge-failover.md`](docs/edge-failover.md) — what happens when a node
+  goes bad: node health from the control plane, the edge's own circuit
+  breaker, retrying safe requests elsewhere within a budget, slow-start rejoin,
+  and the error objective it is tested against.
 - [`docs/hot-upgrade-deploy.md`](docs/hot-upgrade-deploy.md) — the hot-
   upgrade deploy strategy: how control-plane reaches a guest VM's own
   BEAM node at all (node-agent, not control-plane, shares a host with
