@@ -13,6 +13,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/option.{type Option}
 import gleam/result
 import gleam/string
 
@@ -23,14 +24,30 @@ pub type Config {
     /// Control-plane nodes to subscribe to, tried in turn
     /// (`control@10.100.0.1`).
     control_plane_nodes: List(String),
-    /// How long a host's upstream is cached before asking again.
-    route_ttl_ms: Int,
+    /// Where the Prometheus metrics are served (loopback only); `None`:
+    /// not served.
+    metrics_port: Option(Int),
+    /// How long a draining target may keep upgraded connections before
+    /// they're closed with 1001 "going away".
+    drain_timeout_ms: Int,
+    /// An upgraded connection silent this long is closed.
+    upgrade_idle_ms: Int,
+    /// How long to wait for an instance's response head.
+    upstream_timeout_ms: Int,
+    /// What `Retry-After` says when an app has no ready target.
+    retry_after_seconds: Int,
+    /// Signs the reconnect-affinity cookie; shared by all edges so a
+    /// cookie works on whichever one a reconnect lands on.
+    affinity_secret: Option(String),
   )
 }
 
 /// `GOOEY_EDGE_HTTPS_PORT` (443), `GOOEY_EDGE_HTTP_PORT` (80),
-/// `GOOEY_CONTROL_PLANE_NODES` (comma-separated), `GOOEY_EDGE_ROUTE_TTL_MS`
-/// (5000).
+/// `GOOEY_CONTROL_PLANE_NODES` (comma-separated), `GOOEY_EDGE_METRICS_PORT`
+/// (unset: off), `GOOEY_EDGE_DRAIN_TIMEOUT_MS` (300000),
+/// `GOOEY_EDGE_UPGRADE_IDLE_MS` (600000), `GOOEY_EDGE_UPSTREAM_TIMEOUT_MS`
+/// (60000), `GOOEY_EDGE_RETRY_AFTER_SECONDS` (5),
+/// `GOOEY_EDGE_AFFINITY_SECRET` (random per edge when unset).
 pub fn config_from_env() -> Config {
   Config(
     https_port: int_env("GOOEY_EDGE_HTTPS_PORT", 443),
@@ -40,7 +57,15 @@ pub fn config_from_env() -> Config {
       |> string.split(",")
       |> list.map(string.trim)
       |> list.filter(fn(node) { node != "" }),
-    route_ttl_ms: int_env("GOOEY_EDGE_ROUTE_TTL_MS", 5000),
+    metrics_port: envoy.get("GOOEY_EDGE_METRICS_PORT")
+      |> result.try(int.parse)
+      |> option.from_result,
+    drain_timeout_ms: int_env("GOOEY_EDGE_DRAIN_TIMEOUT_MS", 300_000),
+    upgrade_idle_ms: int_env("GOOEY_EDGE_UPGRADE_IDLE_MS", 600_000),
+    upstream_timeout_ms: int_env("GOOEY_EDGE_UPSTREAM_TIMEOUT_MS", 60_000),
+    retry_after_seconds: int_env("GOOEY_EDGE_RETRY_AFTER_SECONDS", 5),
+    affinity_secret: envoy.get("GOOEY_EDGE_AFFINITY_SECRET")
+      |> option.from_result,
   )
 }
 
@@ -67,6 +92,10 @@ pub fn bound_https_port() -> Int
 /// The HTTP port actually bound.
 @external(erlang, "edge_proxy_ffi", "http_port")
 pub fn bound_http_port() -> Int
+
+/// The metrics port actually bound (when configured).
+@external(erlang, "edge_proxy_ffi", "metrics_port")
+pub fn bound_metrics_port() -> Int
 
 fn int_env(name: String, default: Int) -> Int {
   envoy.get(name) |> result.try(int.parse) |> result.unwrap(default)
