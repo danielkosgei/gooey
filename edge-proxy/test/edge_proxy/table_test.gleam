@@ -68,6 +68,14 @@ pub fn a_snapshot_installs_hosts_and_targets_and_replaces_what_was_there_test() 
   assert lookup("shop.example.com") == Ok(#("shop", 8080, [#("1", "ready")]))
 }
 
+/// Every periodic resync replaces the whole table. Requests arriving while
+/// that happens must still find their host: replacing is not "clear, then
+/// refill".
+pub fn replacing_the_whole_table_never_shows_readers_a_gap_test() {
+  fresh_store()
+  assert replace_race() == 0
+}
+
 // -------------------------------------------------- versioned updates
 
 pub fn an_update_applies_once_and_older_or_repeated_ones_change_nothing_test() {
@@ -404,3 +412,6 @@ fn token(app: String, port: Int, id: String, secret: String) -> String
 
 @external(erlang, "edge_proxy_test_ffi", "set_affinity_secret")
 fn set_secret(secret: String) -> Nil
+
+@external(erlang, "edge_proxy_test_ffi", "t_replace_race")
+fn replace_race() -> Int

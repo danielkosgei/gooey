@@ -1,6 +1,8 @@
 //// Typed CRUD for instances ("actual state: one running copy, on one
 //// node" - see `docs/data-model.md` §2.8), wrapping the squirrel-
-//// generated queries in `sql.gleam`. Like `placements.gleam`, the
+//// generated queries in `sql.gleam`. Creating an instance, changing its
+//// status and changing its release each ring the edge gateway's doorbell
+//// (`routing_signal`): they are what the edges route by. Like `placements.gleam`, the
 //// `instances` table has existed since the initial migration; this is
 //// its first Gleam caller.
 
@@ -8,6 +10,7 @@ import control_plane/persistence/error.{type PersistenceError}
 import control_plane/persistence/ids.{
   type InstanceId, type NodeId, type PlacementId, type ReleaseId, InstanceId,
 }
+import control_plane/persistence/routing_signal
 import control_plane/persistence/sql
 import gleam/dict.{type Dict}
 import gleam/list
@@ -45,7 +48,10 @@ pub fn create(
   case
     sql.create_instance(db, placement_id.uuid, node_id.uuid, release_id.uuid)
   {
-    Ok(pog.Returned(_, [row])) -> Ok(from_create_row(row))
+    Ok(pog.Returned(_, [row])) -> {
+      routing_signal.ring()
+      Ok(from_create_row(row))
+    }
     Ok(_) -> Error(error.Other("expected exactly one row back from insert"))
     Error(err) -> Error(error.from_query_error(err))
   }
@@ -57,7 +63,10 @@ pub fn update_status(
   status: InstanceStatus,
 ) -> Result(Instance, PersistenceError) {
   case sql.update_instance_status(db, id.uuid, to_sql_status(status)) {
-    Ok(pog.Returned(_, [row])) -> Ok(from_update_row(row))
+    Ok(pog.Returned(_, [row])) -> {
+      routing_signal.ring()
+      Ok(from_update_row(row))
+    }
     Ok(pog.Returned(_, [])) -> Error(error.NotFound)
     Ok(_) -> Error(error.Other("expected at most one row"))
     Error(err) -> Error(error.from_query_error(err))
@@ -75,7 +84,10 @@ pub fn update_release(
   release_id: ReleaseId,
 ) -> Result(Instance, PersistenceError) {
   case sql.update_instance_release(db, id.uuid, release_id.uuid) {
-    Ok(pog.Returned(_, [row])) -> Ok(from_update_release_row(row))
+    Ok(pog.Returned(_, [row])) -> {
+      routing_signal.ring()
+      Ok(from_update_release_row(row))
+    }
     Ok(pog.Returned(_, [])) -> Error(error.NotFound)
     Ok(_) -> Error(error.Other("expected at most one row"))
     Error(err) -> Error(error.from_query_error(err))

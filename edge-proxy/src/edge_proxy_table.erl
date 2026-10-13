@@ -148,8 +148,14 @@ replace(Epoch, Hosts, Groups) ->
     Gone = [{Key, {removed, T}} || {Key, Ts} <- maps:to_list(Old),
                                    not lists:member(Key, Kept), T <- Ts],
     [ets:delete(?GROUPS, Key) || Key <- maps:keys(Old), not lists:member(Key, Kept)],
-    ets:delete_all_objects(?HOSTS),
-    ets:insert(?HOSTS, [{Host, {AppId, Port}} || {Host, AppId, Port} <- Hosts]),
+    %% New entries first - one insert, atomic to readers - then only the
+    %% hosts that are gone. Clearing the table and refilling it would leave a
+    %% moment in which every host is unknown (a 404 for any request that
+    %% looked in it), on every periodic resync.
+    NewHosts = [{Host, {AppId, Port}} || {Host, AppId, Port} <- Hosts],
+    ets:insert(?HOSTS, NewHosts),
+    Current = maps:from_list(NewHosts),
+    [ets:delete(?HOSTS, Host) || {Host, _} <- ets:tab2list(?HOSTS), not maps:is_key(Host, Current)],
     ets:insert(?META, [{routes_epoch, Epoch}, {hosts_version, {Epoch, 0}}, {routes_synced_at, now_ms()}]),
     Transitions ++ Gone.
 

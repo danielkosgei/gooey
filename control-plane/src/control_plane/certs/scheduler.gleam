@@ -5,9 +5,9 @@
 //// nodes from ordering for the same domain at once.
 
 import control_plane/certs/config.{type Config}
-import control_plane/certs/gateway
 import control_plane/certs/issuer
 import control_plane/certs/renewal
+import control_plane/edge/gateway
 import control_plane/persistence/domains
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}

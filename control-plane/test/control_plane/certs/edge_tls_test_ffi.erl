@@ -90,7 +90,10 @@ https_open(Port, Sni, Roots, Timeout) ->
 
 https_send_get(S, Host, Path) ->
     {ok, Leaf} = ssl:peercert(S),
-    case ssl:send(S, [<<"GET ">>, Path, <<" HTTP/1.1\r\nHost: ">>, Host, <<"\r\n\r\n">>]) of
+    %% `Connection: close`: the edge keeps connections alive, and this client
+    %% reads until the connection ends.
+    case ssl:send(S, [<<"GET ">>, Path, <<" HTTP/1.1\r\nHost: ">>, Host,
+                      <<"\r\nConnection: close\r\n\r\n">>]) of
         ok ->
             Raw = recv_all(S, <<>>),
             case binary:split(Raw, <<"\r\n\r\n">>) of
@@ -186,9 +189,12 @@ start_edge(HttpPort) ->
     stop_edge(),
     [stop_registered(N) || N <- [edge_proxy_store, edge_proxy_control]],
     {ok, _} = application:ensure_all_started(ssl),
+    {ok, _} = application:ensure_all_started(cowboy),
+    edge_proxy_config:set(#{}),
+    edge_proxy_affinity:set_secret(<<"edge-tls-test-affinity-secret-0123">>),
     {ok, Sup} = edge_proxy_sup:start_link(#{https_port => 0, http_port => HttpPort,
                                             control_plane_nodes => [node()],
-                                            route_ttl_ms => 1000}),
+                                            metrics_port => undefined}),
     unlink(Sup),
     persistent_term:put(edge_tls_test_sup, Sup),
-    edge_proxy_listener:port(https).
+    edge_proxy_https:port().

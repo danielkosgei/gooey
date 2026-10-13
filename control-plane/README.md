@@ -95,6 +95,11 @@ supervision tree a stable shape before real behaviour lands.
 - [`docs/edge-tls.md`](docs/edge-tls.md) — HTTPS for app domains: ACME
   issuance and renewal (Pebble-verified), the edge proxy's per-SNI TLS,
   how certificates reach the edges, and what isn't done yet.
+- [`docs/edge-routing.md`](docs/edge-routing.md) — routing requests to a
+  ready instance: the table the control plane keeps current at each edge,
+  forwarding over pooled connections, sticky WebSockets, and how cold
+  rolling deploys, hot upgrades and rollbacks play out (verified under
+  load).
 - [`docs/hot-upgrade-deploy.md`](docs/hot-upgrade-deploy.md) — the hot-
   upgrade deploy strategy: how control-plane reaches a guest VM's own
   BEAM node at all (node-agent, not control-plane, shares a host with

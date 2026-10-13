@@ -11,7 +11,8 @@ Two halves:
   pushes them to the edges.
 - **The edge proxy** (`edge-proxy/`, its own Gleam/OTP release) terminates
   TLS with a certificate picked per SNI name, answers HTTP-01 challenges,
-  redirects plain HTTP to HTTPS, and forwards requests to the app.
+  redirects plain HTTP to HTTPS, and routes requests to the app
+  (`docs/edge-routing.md`).
 
 Issuance never happens on the request path: the edge only serves what the
 control plane has already issued, for names someone attached.
@@ -133,7 +134,7 @@ The scheduler (one per control-plane node, started from
 **HTTPS listener (`GOOEY_EDGE_HTTPS_PORT`, 443).**
 
 - TLS 1.3 and 1.2 only. For 1.2, only ECDHE with AEAD ciphers.
-- ALPN offers `http/1.1` only; this proxy doesn't speak h2.
+- ALPN offers `h2` and `http/1.1` (cowboy speaks both).
 - The certificate comes from the listener's `sni_fun`
   (`edge_proxy_store:sni/1`), which is a lookup in an ETS table:
   - exact name first, then the wildcard one label up;
@@ -142,14 +143,12 @@ The scheduler (one per control-plane node, started from
 - A name with no certificate, or no SNI at all, gets the **default
   certificate**: self-signed, generated at boot, for no real name. It is
   never another customer's.
-- **421 Misdirected Request** is returned when:
-  - the handshake fell back to the default certificate; or
-  - the `Host` header differs from the SNI name.
-  So nothing is ever forwarded under the wrong certificate.
-- After that, the host's route is looked up:
-  - **404** - no running app;
-  - **503** - no gateway to ask;
-  - **502** - the app is down.
+- **421 Misdirected Request** is returned when the handshake fell back to
+  the default certificate, or the `Host` needs a different certificate
+  than the connection's (a wildcard covers every name it matches, so one
+  connection may carry several). So nothing is ever forwarded under the
+  wrong certificate.
+- After that, the request is routed: `docs/edge-routing.md`.
 
 **HTTP listener (`GOOEY_EDGE_HTTP_PORT`, 80).**
 
@@ -180,19 +179,20 @@ e.g. `ERL_FLAGS="-name edge@<host> -setcookie <cookie>"`.
 - Each edge's `edge_proxy_control` subscribes to the registered process
   `gooey_edge_gateway` on one of `GOOEY_CONTROL_PLANE_NODES`, tried in
   turn.
-- It gets a snapshot (every certificate, unsealed, and every live
-  challenge), then a push for each change.
+- It gets a snapshot (every certificate, unsealed, every live challenge,
+  and the routing table), then a push for each change.
 - If the gateway goes away, the edge keeps serving what it has and
   resubscribes with jittered backoff. The fresh snapshot covers anything
   it missed.
 
-**What the gateway does** (`certs/gateway.gleam`):
+**What the gateway does** (`edge/gateway.gleam`):
 
 - Pushes what the local issuer reports, at once.
 - Every 30 seconds, compares the stored certificates with what it last
   pushed and sends the difference. That covers certificates stored by
   another control-plane node, by the CLI, or removed by `detach`.
-- Answers route and challenge lookups.
+- Answers challenge lookups, and keeps the routing table current
+  (`docs/edge-routing.md` §2).
 
 The wire format is plain Erlang terms, documented in
 `control_plane_edge_gateway_ffi.erl`.
@@ -207,23 +207,11 @@ The wire format is plain Erlang terms, documented in
   WireGuard mesh** (`docs/wireguard-mesh.md`) or TLS distribution, never
   over the open internet.
 
-## 6. Forwarding (`edge_proxy_forward.erl`)
+## 6. Forwarding
 
-Minimal, behind a module boundary, to be replaced when real routing
-arrives.
-
-- **Route.** Domain → app → one running instance (`find_route_for_domain.sql`).
-  The address is the instance's guest IP on its node, which must match
-  node-agent's `network::tap_addresses` (`gateway.guest_ip`, cross-checked
-  in `gateway_test`), plus the domain's `target_port`. Routes are cached
-  on the edge for `GOOEY_EDGE_ROUTE_TTL_MS` (5s).
-- **Headers.** Hop-by-hop headers and any client-supplied
-  `X-Forwarded-*`/`Forwarded` are dropped. Then these are set:
-  - `X-Forwarded-For` (the client's address);
-  - `X-Forwarded-Proto: https`;
-  - `X-Forwarded-Host`.
-- **Connection.** One request per connection: `Connection: close` both
-  ways, bytes relayed until the upstream closes.
+Routing a request to an instance - the routing table, target selection,
+the upstream connection pool, WebSockets, deploys - is
+`docs/edge-routing.md`.
 
 ## 7. Configuration and operations
 
@@ -255,7 +243,8 @@ arrives.
 | `GOOEY_EDGE_HTTPS_PORT` | 443 |
 | `GOOEY_EDGE_HTTP_PORT` | 80 |
 | `GOOEY_CONTROL_PLANE_NODES` | none |
-| `GOOEY_EDGE_ROUTE_TTL_MS` | 5000 |
+
+The routing and connection settings are in `docs/edge-routing.md` §9.
 
 **Operator commands** (`certs/cli.gleam`; same environment as the control
 plane, until the API exists):
@@ -285,16 +274,17 @@ gleam run -m control_plane/certs/cli -- detach shop.example.com
   - replacement and snapshots;
   - still answering while the table's owner is suspended, which shows it
     never waits on a process.
-- **`listener_test`.** Real sockets:
-  - forwarding headers, and the client's spoofed `X-Forwarded-For`
-    dropped;
-  - 421 for unknown SNI, missing SNI and Host ≠ SNI;
-  - 404 and 502;
-  - TLS 1.1 refused by the server (`protocol_version`);
-  - ALPN `http/1.1`;
-  - the HTTP redirect, and challenges served (cached, and via the
-    gateway) without redirecting;
+- **`tls_test`.** Real sockets:
+  - 421 for unknown SNI, missing SNI and a Host that needs another
+    certificate; a wildcard authoritative for every name it covers;
+  - TLS 1.1 refused by the server (`protocol_version`); ALPN `h2` and
+    `http/1.1`, and HTTP/2 end to end;
+  - the HTTP redirect, and challenges served (cached) without
+    redirecting;
   - a certificate swap that an open connection survives.
+
+Routing, forwarding, WebSockets and deploys are tested in the same project
+(`docs/edge-routing.md` §10).
 
 `control-plane`:
 
@@ -341,13 +331,12 @@ Pebble runs natively: `scripts/start-pebble.sh` installs it with Go
   but untested against it.
 - **A deployed Firecracker VM behind the edge** has not been tested. In
   the tests the route resolves to a local stand-in app. Reaching a guest
-  across hosts needs routing that doesn't exist yet: the WireGuard mesh's
+  across hosts needs mesh routing that doesn't exist yet: the WireGuard mesh's
   `AllowedIPs` covers each node's `mesh_ip/32`, not its guest subnet
   `172.16.<slot>.0/24`, and nodes don't forward to their taps from the
   mesh. Until then the edge can only reach guests on its own host.
-- **Routing.** One request per connection, no keep-alive, no load
-  balancing across instances, no h2, no WebSocket upgrade (`Upgrade` is
-  dropped). That is all `edge_proxy_forward`'s to replace.
+- **Routing** is built (`docs/edge-routing.md`); what it doesn't do yet is
+  listed there.
 - **No API endpoint** for attaching domains: the control-plane API is
   still a placeholder, so it's the CLI for now.
 - **No seal-key rotation.** Rotating it means re-sealing every row.

@@ -8,13 +8,13 @@
 import control_plane/certs/acme.{Challenger, Dns01, Http01}
 import control_plane/certs/config.{type Config}
 import control_plane/certs/dns01
-import control_plane/certs/edge_event.{
-  type EdgeEvent, CertIssued, ChallengeAdded, ChallengeRemoved,
-}
 import control_plane/certs/names
 import control_plane/certs/preflight
 import control_plane/certs/renewal
 import control_plane/certs/sealed
+import control_plane/edge/event.{
+  type EdgeEvent, CertIssued, ChallengeAdded, ChallengeRemoved,
+}
 import control_plane/persistence/acme as acme_store
 import control_plane/persistence/domains.{type CertStatus, type Domain}
 import control_plane/persistence/error

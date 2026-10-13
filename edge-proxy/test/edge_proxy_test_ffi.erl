@@ -16,7 +16,7 @@
          ws_open/5, ws_send/2, ws_recv/2, ws_close/1, ws_down/2,
          post_streamed/5, slow_download/4, slow_download/5, parallel_get/4, memory_total/0, hammer/4, hammer_stop/1,
          now_ms/0, table_version/1, host_known/1, ws_count/1, going_away_closes/0,
-         gateway_up/0, gateway_down/1, norm_host/1, t_replace/3, t_group/5, t_remove_group/4, t_hosts/4, t_drop/3,
+         gateway_up/0, gateway_down/1, t_replace_race/0, norm_host/1, t_replace/3, t_group/5, t_remove_group/4, t_hosts/4, t_drop/3,
          t_lookup/1, t_pick/4, t_pin/4, t_token/4, set_selector/1, reset_selector/0,
          metrics/0, metric/1, pool_idle/2, with_config/1, sleep_until/2,
          affinity_token/3, set_affinity_secret/1]).
@@ -701,16 +701,38 @@ hammer_loop(Parent, Port, Protocol, Hosts, N, Conns, Acc) ->
                 {C, Conns#{Host => C}}
         end,
         Started = erlang:monotonic_time(millisecond),
-        Ref = gun:get(Conn, <<"/">>, [{<<"host">>, Host}]),
-        Rec = case collect(Conn, Ref, 15000) of
-            {ok, Status, Headers, _} ->
-                Inst = case lists:keyfind(<<"x-instance-id">>, 1, Headers) of
-                    {_, I} -> I; false -> <<>> end,
-                {Started, Status, Host, Inst};
-            {error, Reason} -> {Started, 0, Host, fmt(Reason)}
+        {Rec, Conns2} = case hammer_get(Conn, Host) of
+            {ok, Status, Inst} -> {{Started, Status, Host, Inst}, Conns1};
+            {error, Reason} ->
+                case is_down(Reason) of
+                    %% The server ended the connection (cowboy does, gracefully,
+                    %% after `max_keepalive` requests): what any client does is
+                    %% reconnect and ask again.
+                    true ->
+                        gun:close(Conn),
+                        {ok, C2} = open_gun(Port, Host, Protocol),
+                        case hammer_get(C2, Host) of
+                            {ok, Status, Inst} -> {{Started, Status, Host, Inst}, Conns1#{Host => C2}};
+                            {error, R2} -> {{Started, 0, Host, R2}, Conns1#{Host => C2}}
+                        end;
+                    false -> {{Started, 0, Host, Reason}, Conns1}
+                end
         end,
-        hammer_loop(Parent, Port, Protocol, Hosts, N, Conns1, [Rec | Acc])
+        hammer_loop(Parent, Port, Protocol, Hosts, N, Conns2, [Rec | Acc])
     end.
+
+hammer_get(Conn, Host) ->
+    Ref = gun:get(Conn, <<"/">>, [{<<"host">>, Host}]),
+    case collect(Conn, Ref, 15000) of
+        {ok, Status, Headers, _} ->
+            Inst = case lists:keyfind(<<"x-instance-id">>, 1, Headers) of {_, I} -> I; false -> <<>> end,
+            {ok, Status, Inst};
+        {error, Reason} -> {error, Reason}
+    end.
+
+is_down(Reason) when is_binary(Reason) ->
+    binary:match(Reason, [<<"down">>, <<"noproc">>]) =/= nomatch;
+is_down(_) -> false.
 
 %% Stops the workers; returns every request they made, oldest first.
 hammer_stop(Pids) ->
@@ -816,3 +838,30 @@ gateway_down(Gateway) ->
     receive {'DOWN', Ref, _, _, _} -> ok after 2000 -> ok end,
     _ = sys:get_state(edge_proxy_control),
     nil.
+
+%% Readers look hosts up continuously while the whole table is replaced over and
+%% over with the same content. Returns how many lookups saw anything missing
+%% (an unknown host, or a route with no targets): none, if a full snapshot
+%% is applied without a gap.
+t_replace_race() ->
+    Target = fun(Id) -> {target, Id, <<"n">>, <<"127.0.0.1">>, 8080, ready, 1} end,
+    Hosts = [{<<"shop.example.com">>, <<"shop">>, 8080}, {<<"blog.example.com">>, <<"blog">>, 8080}],
+    Groups = [{<<"shop">>, 8080, 1, [Target(<<"s1">>)]}, {<<"blog">>, 8080, 1, [Target(<<"b1">>)]}],
+    edge_proxy_table:replace(1, Hosts, Groups),
+    Self = self(),
+    Readers = [spawn_link(fun() -> race_reader(Self, 0) end) || _ <- lists:seq(1, 4)],
+    [edge_proxy_table:replace(1, Hosts, Groups) || _ <- lists:seq(1, 5000)],
+    [R ! stop || R <- Readers],
+    lists:sum([receive {misses, R, N} -> N after 5000 -> 1 end || R <- Readers]).
+
+race_reader(Parent, Misses) ->
+    receive stop -> Parent ! {misses, self(), Misses}
+    after 0 ->
+        Missing = lists:foldl(fun(Host, Acc) ->
+            case edge_proxy_table:lookup(Host) of
+                {ok, _, [_ | _]} -> Acc;
+                _ -> Acc + 1
+            end
+        end, 0, [<<"shop.example.com">>, <<"blog.example.com">>]),
+        race_reader(Parent, Misses + Missing)
+    end.
