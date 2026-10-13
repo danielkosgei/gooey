@@ -92,6 +92,9 @@ supervision tree a stable shape before real behaviour lands.
   generation, the two real `systools`/`gleam export erlang-shipment` gaps
   found empirically (no `.rel` file, `.appup` must exist before `relup`
   generation), and why fixtures use plain Erlang instead of Gleam.
+- [`docs/edge-tls.md`](docs/edge-tls.md) — HTTPS for app domains: ACME
+  issuance and renewal (Pebble-verified), the edge proxy's per-SNI TLS,
+  how certificates reach the edges, and what isn't done yet.
 - [`docs/hot-upgrade-deploy.md`](docs/hot-upgrade-deploy.md) — the hot-
   upgrade deploy strategy: how control-plane reaches a guest VM's own
   BEAM node at all (node-agent, not control-plane, shares a host with

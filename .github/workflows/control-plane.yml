@@ -5,11 +5,14 @@ on:
     paths:
       - "control-plane/**"
       - "node-agent/**"
+      # The certificate tests run the edge proxy in-process.
+      - "edge-proxy/**"
       - ".github/workflows/control-plane.yml"
   pull_request:
     paths:
       - "control-plane/**"
       - "node-agent/**"
+      - "edge-proxy/**"
       - ".github/workflows/control-plane.yml"
 
 jobs:
@@ -118,6 +121,21 @@ jobs:
           echo "node-agent test harness never became healthy" >&2
           docker logs node-agent-test
           exit 1
+
+      # certs/edge_tls_test.gleam obtains real certificates from Pebble,
+      # Let's Encrypt's test CA, through a real edge proxy - see
+      # control-plane/docs/edge-tls.md §Testing. Built from source and
+      # cached like mc above (Pebble needs a newer Go than mc's pin, which
+      # GOTOOLCHAIN=auto fetches).
+      - uses: actions/cache@v4
+        with:
+          path: ~/pebble-bin
+          key: pebble-v2.10.1-${{ runner.os }}
+      - name: Start Pebble
+        run: ./scripts/start-pebble.sh
+        env:
+          GOBIN: /home/runner/pebble-bin
+          GOTOOLCHAIN: auto
 
       - run: gleam test
         env:

@@ -1,0 +1,76 @@
+//// The edge proxy (docs/edge-tls.md): terminates TLS for app domains
+//// with a certificate chosen per SNI name, answers ACME HTTP-01
+//// challenges and redirects everything else on plain HTTP to HTTPS, and
+//// forwards each request to one running instance of the app.
+////
+//// Certificates come from the control plane, which obtains and renews
+//// them: the edge subscribes to its gateway over distributed Erlang, so
+//// it must run as a distributed node sharing the control plane's cookie
+//// (`ERL_FLAGS="-name edge@<host> -setcookie <cookie>"`).
+
+import envoy
+import gleam/dynamic.{type Dynamic}
+import gleam/erlang/process
+import gleam/int
+import gleam/list
+import gleam/result
+import gleam/string
+
+pub type Config {
+  Config(
+    https_port: Int,
+    http_port: Int,
+    /// Control-plane nodes to subscribe to, tried in turn
+    /// (`control@10.100.0.1`).
+    control_plane_nodes: List(String),
+    /// How long a host's upstream is cached before asking again.
+    route_ttl_ms: Int,
+  )
+}
+
+/// `GOOEY_EDGE_HTTPS_PORT` (443), `GOOEY_EDGE_HTTP_PORT` (80),
+/// `GOOEY_CONTROL_PLANE_NODES` (comma-separated), `GOOEY_EDGE_ROUTE_TTL_MS`
+/// (5000).
+pub fn config_from_env() -> Config {
+  Config(
+    https_port: int_env("GOOEY_EDGE_HTTPS_PORT", 443),
+    http_port: int_env("GOOEY_EDGE_HTTP_PORT", 80),
+    control_plane_nodes: envoy.get("GOOEY_CONTROL_PLANE_NODES")
+      |> result.unwrap("")
+      |> string.split(",")
+      |> list.map(string.trim)
+      |> list.filter(fn(node) { node != "" }),
+    route_ttl_ms: int_env("GOOEY_EDGE_ROUTE_TTL_MS", 5000),
+  )
+}
+
+pub fn main() -> Nil {
+  let config = config_from_env()
+  case start(config) {
+    Ok(_) -> process.sleep_forever()
+    Error(reason) ->
+      panic as { "edge proxy failed to start: " <> string.inspect(reason) }
+  }
+}
+
+/// Starts the whole edge (store, subscription, both listeners) under one
+/// supervisor, linked to the caller.
+pub fn start(config: Config) -> Result(process.Pid, Dynamic) {
+  start_sup(config)
+}
+
+/// The HTTPS port actually bound - what was asked for, or the OS's
+/// choice for port 0.
+@external(erlang, "edge_proxy_ffi", "https_port")
+pub fn bound_https_port() -> Int
+
+/// The HTTP port actually bound.
+@external(erlang, "edge_proxy_ffi", "http_port")
+pub fn bound_http_port() -> Int
+
+fn int_env(name: String, default: Int) -> Int {
+  envoy.get(name) |> result.try(int.parse) |> result.unwrap(default)
+}
+
+@external(erlang, "edge_proxy_ffi", "start_sup")
+fn start_sup(config: Config) -> Result(process.Pid, Dynamic)
