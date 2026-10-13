@@ -12,10 +12,10 @@
 
 import control_plane/certs/cli
 import control_plane/certs/config.{type Config, CaBundle, ChallTestSrv, Config}
-import control_plane/certs/gateway
 import control_plane/certs/issuer
 import control_plane/certs/scheduler
 import control_plane/certs/sealed
+import control_plane/edge/gateway
 import control_plane/persistence/applications
 import control_plane/persistence/db
 import control_plane/persistence/domains
@@ -89,9 +89,11 @@ pub fn a_new_domain_is_issued_and_served_over_https_test() {
   assert leaf == chain_leaf(chain)
   let assert Ok(head) = upstream_request()
   assert string.starts_with(head, "GET /hello HTTP/1.1\r\n")
-  assert string.contains(head, "X-Forwarded-Proto: https\r\n")
-  assert string.contains(head, "X-Forwarded-Host: " <> domain <> "\r\n")
-  assert string.contains(head, "X-Forwarded-For: 127.0.0.1\r\n")
+  // Header names are case-insensitive; the edge sends them lowercase.
+  let head = string.lowercase(head)
+  assert string.contains(head, "x-forwarded-proto: https\r\n")
+  assert string.contains(head, "x-forwarded-host: " <> domain <> "\r\n")
+  assert string.contains(head, "x-forwarded-for: 127.0.0.1\r\n")
 }
 
 pub fn a_dry_run_renewal_validates_for_real_and_changes_nothing_test() {
@@ -281,7 +283,8 @@ type Env {
 
 fn with_env(platform_domain: Option(String), run: fn(Env) -> Nil) -> Nil {
   let pool = process.new_name("edge_tls_test_db")
-  let assert Ok(conn) = db.start(db.config_from_env(pool) |> pog.pool_size(3))
+  let assert Ok(#(conn, db_pool)) =
+    db.start_stoppable(db.config_from_env(pool) |> pog.pool_size(3))
     as "could not connect to the test database - is `docker compose up -d` running? See the root README."
   delete_leftovers(conn)
   let suffix = suffix()
@@ -293,8 +296,8 @@ fn with_env(platform_domain: Option(String), run: fn(Env) -> Nil) -> Nil {
   let assert Ok(started) =
     gateway.start(gateway.Deps(
       db_pool: pool,
-      seal_key: config.seal_key,
-      upstream: fn(_route) { upstream },
+      seal_key: Some(config.seal_key),
+      resolve: fn(_placement) { upstream },
       resync_ms: 1000,
     ))
   // Outlives this test's process; the next test stops it.
@@ -314,6 +317,7 @@ fn with_env(platform_domain: Option(String), run: fn(Env) -> Nil) -> Nil {
   stop_edge()
   stop_registered("gooey_edge_gateway")
   delete_fixture(conn, fixture)
+  db.stop(db_pool)
 }
 
 fn test_config(platform_domain: Option(String)) -> Config {

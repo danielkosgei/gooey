@@ -159,8 +159,14 @@ fn normalized(
 fn with_db(
   run: fn(pog.Connection) -> Result(String, String),
 ) -> Result(String, String) {
-  case db.connect(process.new_name("certs_cli_db")) {
-    Ok(conn) -> run(conn)
+  case
+    db.start_stoppable(db.config_from_env(process.new_name("certs_cli_db")))
+  {
+    Ok(#(conn, pool)) -> {
+      let result = run(conn)
+      db.stop(pool)
+      result
+    }
     Error(err) ->
       Error("cannot connect to the database: " <> string.inspect(err))
   }

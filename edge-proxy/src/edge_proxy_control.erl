@@ -1,10 +1,15 @@
-%% The edge's subscription to the control plane (docs/edge-tls.md
-%% §Edges): subscribes to the gateway (`gooey_edge_gateway`) on one of
-%% the configured control-plane nodes, loads its snapshot into the store,
-%% then applies each push - a renewed certificate is served from the next
-%% handshake on, no restart. If the gateway goes away the edge keeps
-%% serving what it has and resubscribes (another node, or the same one
-%% once it's back) with backoff; the fresh snapshot covers anything missed.
+%% The edge's subscription to the control plane (docs/edge-tls.md §Edges,
+%% docs/edge-routing.md §Keeping the table current): subscribes to the
+%% gateway (`gooey_edge_gateway`) on one of the configured control-plane
+%% nodes, loads its snapshot - certificates, challenges, the routing table -
+%% then applies each push: a renewed certificate is served from the next
+%% handshake on, and a target that became ready or started draining is
+%% routed (or not) from the next request on. No restart, no polling.
+%%
+%% If the gateway goes away - the control plane restarting, a netsplit - the
+%% edge keeps serving exactly what it has (certificates *and* routes) and
+%% says so loudly; it resubscribes (another node, or the same one once it's
+%% back) with backoff, and the fresh snapshot covers anything missed.
 %%
 %% The wire format is documented in the control plane's
 %% `control_plane_edge_gateway_ffi.erl`.
@@ -63,6 +68,28 @@ handle_info({gooey_edge_snapshot, Gateway, Certs, Challenges}, State) ->
     logger:info("edge: subscribed to ~p: ~b certificates", [node(Gateway), length(Certs)]),
     {noreply, State#state{gateway = Monitored, waiting = none, backoff = ?MIN_BACKOFF_MS}};
 
+handle_info({gooey_edge_routes, Epoch, Hosts, Groups}, State) ->
+    handle_transitions(edge_proxy_table:replace(Epoch, Hosts, Groups)),
+    {noreply, State};
+handle_info({gooey_edge_group, Epoch, AppId, Port, Seq, Targets}, State) ->
+    case edge_proxy_table:apply_group(Epoch, AppId, Port, Seq, Targets) of
+        {applied, Transitions} -> handle_transitions(Transitions);
+        {stale, _} -> edge_proxy_metrics:inc({routing, stale_update})
+    end,
+    {noreply, State};
+handle_info({gooey_edge_group_removed, Epoch, AppId, Port, Seq}, State) ->
+    case edge_proxy_table:remove_group(Epoch, AppId, Port, Seq) of
+        {applied, Transitions} -> handle_transitions(Transitions);
+        {stale, _} -> edge_proxy_metrics:inc({routing, stale_update})
+    end,
+    {noreply, State};
+handle_info({gooey_edge_hosts, Epoch, Seq, Added, Removed}, State) ->
+    case edge_proxy_table:apply_hosts(Epoch, Seq, Added, Removed) of
+        applied -> ok;
+        stale -> edge_proxy_metrics:inc({routing, stale_update})
+    end,
+    {noreply, State};
+
 handle_info({gooey_edge_cert, Domain, Chain, Key}, State) ->
     case edge_proxy_store:put_cert(Domain, Chain, Key) of
         ok -> ok;
@@ -80,12 +107,36 @@ handle_info({gooey_edge_challenge_removed, Token}, State) ->
     {noreply, State};
 
 handle_info({'DOWN', Ref, process, _, Reason}, #state{gateway = {_, Ref}} = State) ->
-    logger:warning("edge: control-plane gateway went away (~p); still serving cached certificates", [Reason]),
+    logger:error("edge: LOST the control-plane gateway (~p). Still serving the last "
+                 "known certificates and routing table; resubscribing", [Reason]),
     edge_proxy_store:clear_gateway(),
     {noreply, retry(State#state{gateway = none})};
 
 handle_info(_, State) ->
     {noreply, State}.
+
+%% What a routing update did to the table: logged (these are the deploy
+%% events - rare), and the draining and removals handed to the connection
+%% tracker, which owns what happens to a target's open connections.
+handle_transitions(Transitions) ->
+    lists:foreach(fun
+        ({Key, {state, From, #{state := To} = T}}) ->
+            logger:info("edge: target ~ts ~p -> ~p (~ts)", [maps:get(id, T), From, To, route(Key)]),
+            case To of
+                draining -> edge_proxy_conns:target_draining(Key, T);
+                _ -> ok
+            end;
+        ({Key, {added, T}}) ->
+            logger:info("edge: target ~ts added, ~p (~ts)", [maps:get(id, T), maps:get(state, T), route(Key)]);
+        ({Key, {removed, T}}) ->
+            logger:info("edge: target ~ts removed (~ts)", [maps:get(id, T), route(Key)]),
+            edge_proxy_conns:target_removed(Key, T);
+        ({Key, {updated, T}}) ->
+            logger:info("edge: target ~ts updated, release ~p (~ts)",
+                        [maps:get(id, T), maps:get(release, T), route(Key)])
+    end, Transitions).
+
+route({AppId, Port}) -> io_lib:format("~ts:~b", [AppId, Port]).
 
 retry(#state{backoff = Backoff} = State) ->
     Jittered = Backoff div 2 + rand:uniform(Backoff div 2 + 1),

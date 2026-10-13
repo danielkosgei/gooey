@@ -10,16 +10,17 @@
 -module(edge_proxy_store).
 -behaviour(gen_server).
 
--export([start_link/0, sni/1, has_cert/1, put_cert/3, remove_cert/1, replace_certs/1,
-         cert_domains/0, cert_der/1, default_certs_keys/0,
+-export([start_link/0, sni/1, has_cert/1, cert_key/1, put_cert/3, remove_cert/1,
+         replace_certs/1, cert_domains/0, cert_der/1, default_certs_keys/0,
          put_challenge/2, remove_challenge/1, replace_challenges/1, challenge/1,
-         cached_route/1, cache_route/3, forget_routes/0,
          gateway/0, set_gateway/1, clear_gateway/0]).
 -export([init/1, handle_call/3, handle_cast/2]).
 
 -define(CERTS, edge_proxy_certs).
 -define(CHALLENGES, edge_proxy_challenges).
--define(ROUTES, edge_proxy_routes).
+-define(HOSTS, edge_proxy_hosts).
+-define(GROUPS, edge_proxy_groups).
+-define(ROUND_ROBIN, edge_proxy_rr).
 -define(META, edge_proxy_meta).
 
 start_link() ->
@@ -29,12 +30,12 @@ init([]) ->
     Opts = [named_table, public, set, {read_concurrency, true}],
     ets:new(?CERTS, Opts),
     ets:new(?CHALLENGES, Opts),
-    ets:new(?ROUTES, Opts),
+    %% The routing table (edge_proxy_table): host -> route key, route key
+    %% -> targets, and the round-robin counters.
+    ets:new(?HOSTS, Opts),
+    ets:new(?GROUPS, Opts),
+    ets:new(?ROUND_ROBIN, Opts),
     ets:new(?META, Opts),
-    #{cert := Der, key := Key} =
-        public_key:pkix_test_root_cert("gooey edge default", [{key, {namedCurve, secp256r1}}, {digest, sha256}]),
-    ets:insert(?META, {default, #{cert => Der,
-                                  key => {'ECPrivateKey', public_key:der_encode('ECPrivateKey', Key)}}}),
     {ok, nil}.
 
 handle_call(_, _, State) -> {reply, ok, State}.
@@ -59,18 +60,36 @@ has_cert(Name) -> lookup(name(Name)) =/= error.
 
 %% Exact name first, then the wildcard one level up (`*.gooey.app` covers
 %% `shop.gooey.app`, never `a.shop.gooey.app`).
-lookup(<<>>) -> error;
 lookup(Name) ->
+    case find(Name) of
+        {ok, _Key, Opts} -> {ok, Opts};
+        error -> error
+    end.
+
+%% The table key of the certificate that serves `Name`: `Name` itself, or
+%% the wildcard covering it. Two names with the same key are served by
+%% the same certificate - which is what makes a connection opened for one
+%% authoritative for the other.
+cert_key(undefined) -> error;
+cert_key(Name) ->
+    case find(name(Name)) of
+        {ok, Key, _Opts} -> {ok, Key};
+        error -> error
+    end.
+
+find(<<>>) -> error;
+find(Name) ->
     case ets:lookup(?CERTS, Name) of
-        [{_, Opts, _}] -> {ok, Opts};
+        [{_, Opts, _}] -> {ok, Name, Opts};
         [] ->
             case binary:split(Name, <<".">>) of
                 [_, Parent] ->
                     case binary:match(Parent, <<".">>) of
                         nomatch -> error;
                         _ ->
-                            case ets:lookup(?CERTS, <<"*.", Parent/binary>>) of
-                                [{_, Opts, _}] -> {ok, Opts};
+                            Wild = <<"*.", Parent/binary>>,
+                            case ets:lookup(?CERTS, Wild) of
+                                [{_, Opts, _}] -> {ok, Wild, Opts};
                                 [] -> error
                             end
                     end;
@@ -109,9 +128,21 @@ cert_der(Domain) ->
         _ -> {error, nil}
     end.
 
+%% The certificate presented when a client asks for no name, or one without a
+%% certificate. Made once per VM, on first use (the HTTPS listener asks for it
+%% while the supervisor is still building its children, before this
+%% process's tables exist - so it can't live in them).
 default_certs_keys() ->
-    [{_, Default}] = ets:lookup(?META, default),
-    [Default].
+    case persistent_term:get(edge_proxy_default_cert, undefined) of
+        undefined ->
+            #{cert := Der, key := Key} =
+                public_key:pkix_test_root_cert("gooey edge default",
+                                               [{key, {namedCurve, secp256r1}}, {digest, sha256}]),
+            Default = #{cert => Der, key => {'ECPrivateKey', public_key:der_encode('ECPrivateKey', Key)}},
+            persistent_term:put(edge_proxy_default_cert, Default),
+            [Default];
+        Default -> [Default]
+    end.
 
 ssl_opts(ChainPem, KeyDer) ->
     try
@@ -147,21 +178,6 @@ challenge(Token) ->
         [{_, KeyAuth}] -> {ok, KeyAuth};
         [] -> {error, nil}
     end.
-
-%% ------------------------------------------------------------- routes
-
-cached_route(Host) ->
-    Now = erlang:monotonic_time(millisecond),
-    case ets:lookup(?ROUTES, Host) of
-        [{_, Upstream, Until}] when Until > Now -> {ok, Upstream};
-        _ -> {error, nil}
-    end.
-
-cache_route(Host, Upstream, TtlMs) ->
-    ets:insert(?ROUTES, {Host, Upstream, erlang:monotonic_time(millisecond) + TtlMs}),
-    ok.
-
-forget_routes() -> ets:delete_all_objects(?ROUTES), ok.
 
 %% ------------------------------------------------------------ gateway
 

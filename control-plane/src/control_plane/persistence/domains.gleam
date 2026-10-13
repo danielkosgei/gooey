@@ -6,6 +6,7 @@
 
 import control_plane/persistence/error.{type PersistenceError}
 import control_plane/persistence/ids.{type ApplicationId}
+import control_plane/persistence/routing_signal
 import control_plane/persistence/sql
 import gleam/list
 import gleam/option.{type Option}
@@ -60,7 +61,8 @@ pub fn attach(
   target_port: Int,
 ) -> Result(Domain, PersistenceError) {
   case sql.attach_domain(db, domain, app_id.uuid, sql.Custom, target_port) {
-    Ok(pog.Returned(_, [r])) ->
+    Ok(pog.Returned(_, [r])) -> {
+      routing_signal.ring()
       Ok(from_columns(
         r.domain,
         r.app_id,
@@ -78,6 +80,7 @@ pub fn attach(
         r.lease_owner,
         r.lease_until,
       ))
+    }
     Ok(_) -> Error(error.Other("expected exactly one row back from insert"))
     Error(err) -> Error(error.from_query_error(err))
   }
@@ -156,7 +159,10 @@ pub fn detach(
   domain: String,
 ) -> Result(Nil, PersistenceError) {
   case sql.detach_domain(db, domain) {
-    Ok(pog.Returned(_, [_])) -> Ok(Nil)
+    Ok(pog.Returned(_, [_])) -> {
+      routing_signal.ring()
+      Ok(Nil)
+    }
     Ok(_) -> Error(error.NotFound)
     Error(err) -> Error(error.from_query_error(err))
   }
@@ -235,24 +241,6 @@ pub fn store_certificate(
     )
   {
     Ok(pog.Returned(_, [_])) -> Ok(Nil)
-    Ok(_) -> Error(error.NotFound)
-    Error(err) -> Error(error.from_query_error(err))
-  }
-}
-
-/// Where to forward a domain's requests until edge routing exists: one
-/// running instance of its app.
-pub type Route {
-  Route(target_port: Int, instance_id: Uuid, node_id: Uuid, mesh_ip: String)
-}
-
-pub fn find_route(
-  db: pog.Connection,
-  domain: String,
-) -> Result(Route, PersistenceError) {
-  case sql.find_route_for_domain(db, domain) {
-    Ok(pog.Returned(_, [r])) ->
-      Ok(Route(r.target_port, r.instance_id, r.node_id, r.mesh_ip))
     Ok(_) -> Error(error.NotFound)
     Error(err) -> Error(error.from_query_error(err))
   }

@@ -59,6 +59,29 @@ pub fn connect(
   start(config_from_env(pool_name))
 }
 
+/// Like `start`, but also returns the pool's process, for a caller that
+/// starts a pool of its own for a short time - a test, a one-off command -
+/// to `stop` it when done. (A pool is linked to whoever starts it, but a
+/// normal exit of that process doesn't take it down: left alone it keeps its
+/// connections open until the VM exits, and a test suite that starts one
+/// per test runs Postgres out of connections.)
+pub fn start_stoppable(
+  config: pog.Config,
+) -> Result(#(pog.Connection, process.Pid), actor.StartError) {
+  case pog.start(config) {
+    Ok(started) -> Ok(#(started.data, started.pid))
+    Error(error) -> Error(error)
+  }
+}
+
+/// Stops a pool started with `start_stoppable`, closing its connections.
+pub fn stop(pool: process.Pid) -> Nil {
+  // Unlinked first: it is linked to the process that started it, and a kill
+  // would otherwise be passed on to that process.
+  process.unlink(pool)
+  process.kill(pool)
+}
+
 /// Like `connect`, but takes an explicit `pog.Config` instead of building
 /// one from the environment - lets a caller (e.g. tests wanting a smaller
 /// pool than `DATABASE_POOL_SIZE`) start from `config_from_env` and tweak

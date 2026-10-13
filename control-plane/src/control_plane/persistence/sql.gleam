@@ -1388,61 +1388,6 @@ returning domain;
   |> pog.execute(db)
 }
 
-/// A row you get from running the `find_route_for_domain` query
-/// defined in `./src/control_plane/persistence/sql/find_route_for_domain.sql`.
-///
-/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
-/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
-///
-pub type FindRouteForDomainRow {
-  FindRouteForDomainRow(
-    target_port: Int,
-    instance_id: Uuid,
-    node_id: Uuid,
-    mesh_ip: String,
-  )
-}
-
-/// Minimal forwarding (until edge routing exists): one running instance of
-/// the app a domain is attached to, with the node it runs on.
-///
-/// > 🐿️ This function was generated automatically using v4.7.0 of
-/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
-///
-pub fn find_route_for_domain(
-  db: pog.Connection,
-  d_omain: String,
-) -> Result(pog.Returned(FindRouteForDomainRow), pog.QueryError) {
-  let decoder = {
-    use target_port <- decode.field(0, decode.int)
-    use instance_id <- decode.field(1, uuid_decoder())
-    use node_id <- decode.field(2, uuid_decoder())
-    use mesh_ip <- decode.field(3, decode.string)
-    decode.success(FindRouteForDomainRow(
-      target_port:,
-      instance_id:,
-      node_id:,
-      mesh_ip:,
-    ))
-  }
-
-  "-- Minimal forwarding (until edge routing exists): one running instance of
--- the app a domain is attached to, with the node it runs on.
-select d.target_port, i.id as instance_id, n.id as node_id, n.mesh_ip
-from domains d
-join placements p on p.app_id = d.app_id
-join instances i on i.placement_id = p.id
-join nodes n on n.id = i.node_id
-where d.domain = $1 and i.status = 'running'
-order by i.started_at desc
-limit 1;
-"
-  |> pog.query
-  |> pog.parameter(pog.text(d_omain))
-  |> pog.returning(decoder)
-  |> pog.execute(db)
-}
-
 /// A row you get from running the `get_acme_account` query
 /// defined in `./src/control_plane/persistence/sql/get_acme_account.sql`.
 ///
@@ -3018,6 +2963,110 @@ order by version desc;
 "
   |> pog.query
   |> pog.parameter(pog.text(uuid.to_string(app_id)))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `list_routable_domains` query
+/// defined in `./src/control_plane/persistence/sql/list_routable_domains.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListRoutableDomainsRow {
+  ListRoutableDomainsRow(domain: String, app_id: Option(Uuid), target_port: Int)
+}
+
+/// The hosts the edge routes: every custom domain attached to an app, with the
+/// port the app listens on (the platform wildcard has no app and no route).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_routable_domains(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListRoutableDomainsRow), pog.QueryError) {
+  let decoder = {
+    use domain <- decode.field(0, decode.string)
+    use app_id <- decode.field(1, decode.optional(uuid_decoder()))
+    use target_port <- decode.field(2, decode.int)
+    decode.success(ListRoutableDomainsRow(domain:, app_id:, target_port:))
+  }
+
+  "-- The hosts the edge routes: every custom domain attached to an app, with the
+-- port the app listens on (the platform wildcard has no app and no route).
+select domain, app_id, target_port
+from domains
+where kind = 'custom' and app_id is not null
+order by domain;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `list_routable_instances` query
+/// defined in `./src/control_plane/persistence/sql/list_routable_instances.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListRoutableInstancesRow {
+  ListRoutableInstancesRow(
+    app_id: Uuid,
+    instance_id: Uuid,
+    node_id: Uuid,
+    mesh_ip: String,
+    status: InstanceStatus,
+    release_version: Int,
+  )
+}
+
+/// The instances the edge may route to or must keep track of: every instance
+/// that is starting, running or draining, of an app that has a domain, with
+/// the node it runs on and the version of the release it runs. Oldest first,
+/// so the order of an app's targets is stable.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_routable_instances(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListRoutableInstancesRow), pog.QueryError) {
+  let decoder = {
+    use app_id <- decode.field(0, uuid_decoder())
+    use instance_id <- decode.field(1, uuid_decoder())
+    use node_id <- decode.field(2, uuid_decoder())
+    use mesh_ip <- decode.field(3, decode.string)
+    use status <- decode.field(4, instance_status_decoder())
+    use release_version <- decode.field(5, decode.int)
+    decode.success(ListRoutableInstancesRow(
+      app_id:,
+      instance_id:,
+      node_id:,
+      mesh_ip:,
+      status:,
+      release_version:,
+    ))
+  }
+
+  "-- The instances the edge may route to or must keep track of: every instance
+-- that is starting, running or draining, of an app that has a domain, with
+-- the node it runs on and the version of the release it runs. Oldest first,
+-- so the order of an app's targets is stable.
+select p.app_id, i.id as instance_id, i.node_id, n.mesh_ip, i.status,
+       r.version as release_version
+from instances i
+join placements p on p.id = i.placement_id
+join nodes n on n.id = i.node_id
+join releases r on r.id = i.release_id
+where i.status in ('starting', 'running', 'draining')
+  and p.app_id in (
+    select app_id from domains where kind = 'custom' and app_id is not null
+  )
+order by i.started_at, i.id;
+"
+  |> pog.query
   |> pog.returning(decoder)
   |> pog.execute(db)
 }

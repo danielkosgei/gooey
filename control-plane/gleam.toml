@@ -40,3 +40,5 @@ squirrel = "4.7.0"
 # The certificate tests run a real edge proxy in-process
 # (test/control_plane/certs/edge_tls_test.gleam).
 edge_proxy = { path = "../edge-proxy" }
+# HTTP/2 and WebSocket clients for those tests.
+gun = "2.2.0"

@@ -27,7 +27,7 @@ const test_pool_size = 1
 pub fn with_db(run: fn(pog.Connection) -> Nil) -> Nil {
   let pool_name = process.new_name("persistence_test_db")
   let config = db.config_from_env(pool_name) |> pog.pool_size(test_pool_size)
-  let assert Ok(conn) = db.start(config)
+  let assert Ok(#(conn, pool)) = db.start_stoppable(config)
     as "could not connect to the test database - is `docker compose up -d` running? See the root README."
 
   let result =
@@ -36,6 +36,9 @@ pub fn with_db(run: fn(pog.Connection) -> Nil) -> Nil {
       // Always roll back: this is a test, not real data.
       Error(Nil)
     })
+
+  // This test's pool is closed with it, not left open for the rest of the run.
+  db.stop(pool)
 
   case result {
     Error(pog.TransactionRolledBack(Nil)) -> Nil

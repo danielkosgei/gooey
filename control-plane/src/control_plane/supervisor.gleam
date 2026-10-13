@@ -6,6 +6,7 @@ import control_plane/build
 import control_plane/certs
 import control_plane/certs/scheduler as cert_scheduler
 import control_plane/clustering
+import control_plane/edge
 import control_plane/persistence/db
 import control_plane/scheduling
 import gleam/erlang/process
@@ -39,6 +40,7 @@ pub fn start(
   |> supervisor.add(scheduling.supervised())
   |> supervisor.add(build.supervised())
   |> supervisor.add(api.supervised())
+  |> edge.add_to(db_pool_name)
   |> certs.add_to(db_pool_name, cert_scheduler_name)
   |> supervisor.start
 }
