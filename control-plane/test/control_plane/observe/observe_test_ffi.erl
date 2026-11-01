@@ -130,16 +130,20 @@ t_mailbox() ->
     ok = sys:suspend(Target),
     [Target ! {fill, N} || N <- lists:seq(1, M)],
     try
-        Snap = sample(opts(#{})),
-        [First | _] = maps:get(message_queue_len, maps:get(top, Snap)),
-        same(pid_bin(Target), maps:get(pid, First)),
-        same(M, maps:get(message_queue_len, First)),
+        %% N is large enough that the fixture is listed even on a busy
+        %% node, where other processes (the test runner's, in a full suite)
+        %% may have longer mailboxes of their own.
+        Snap = sample(opts(#{top_n => 50})),
+        Ranked = maps:get(message_queue_len, maps:get(top, Snap)),
+        [Ours] = [E || E <- Ranked, maps:get(pid, E) =:= pid_bin(Target)],
+        same(M, maps:get(message_queue_len, Ours)),
         {message_queue_len, M} = process_info(Target, message_queue_len),
-        %% The idle workers have empty mailboxes and are not ranked above it.
-        lists:foreach(
-          fun(E) ->
-                  true = maps:get(message_queue_len, E) =< M
-          end, maps:get(message_queue_len, maps:get(top, Snap)))
+        %% Ranked by mailbox length, longest first, and nothing above the
+        %% fixture is shorter than it.
+        Lengths = [maps:get(message_queue_len, E) || E <- Ranked],
+        same(lists:reverse(lists:sort(Lengths)), Lengths),
+        Above = lists:takewhile(fun(E) -> maps:get(pid, E) =/= pid_bin(Target) end, Ranked),
+        true = lists:all(fun(E) -> maps:get(message_queue_len, E) >= M end, Above)
     after
         ok = sys:resume(Target),
         lists:foreach(fun kill/1, [Target | Pids])
@@ -309,9 +313,13 @@ t_top_matches_full_scan() ->
         Red = [element(3, E) || E <- maps:get(reductions, Top)],
         10 = length(Red),
         same(lists:reverse(lists:sort(Red)), Red),
-        %% The ranked mailboxes are the fixtures' (all > 100).
-        Qs = [element(4, E) || E <- maps:get(message_queue_len, Top)],
-        same(lists:seq(130, 121, -1), [Q || Q <- Qs]) ,
+        %% The fixtures that made the list are the longest of the fixtures,
+        %% in order (other processes on a busy node may outrank some of
+        %% them, so how many is not fixed).
+        Fixtures = [element(4, E) || E <- maps:get(message_queue_len, Top),
+                                     lists:member(element(1, E), Pids)],
+        true = length(Fixtures) >= 1,
+        same(lists:sublist(lists:seq(130, 101, -1), length(Fixtures)), Fixtures),
         %% N larger than the process count returns every process.
         {_, All, _} = gooey_observe:scan_top(#{}, false, 5000),
         true = abs(length(Entries) - length(maps:get(memory, All))) =< 5,
@@ -497,7 +505,7 @@ t_no_secrets() ->
     P = worker(),
     ok = sys:suspend(P),
     P ! {password, Secret},
-    P ! {fill, 1},
+    [P ! {fill, I} || I <- lists:seq(1, 60000)],
     Holder = spawn(fun() ->
                            put(api_key, Secret),
                            Held = {state, Secret},
@@ -510,7 +518,7 @@ t_no_secrets() ->
         Bin = iolist_to_binary(json:encode(Snap)),
         nomatch = binary:match(Bin, Secret),
         %% ...while the process itself *is* there, with its mailbox size.
-        {message_queue_len, 2} = process_info(P, message_queue_len),
+        {message_queue_len, 60001} = process_info(P, message_queue_len),
         Pid = pid_bin(P),
         {_, _} = binary:match(Bin, Pid)
     after
