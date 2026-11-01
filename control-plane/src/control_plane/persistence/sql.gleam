@@ -2813,6 +2813,51 @@ order by created_at desc;
   |> pog.execute(db)
 }
 
+/// A row you get from running the `list_observable_instances` query
+/// defined in `./src/control_plane/persistence/sql/list_observable_instances.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ListObservableInstancesRow {
+  ListObservableInstancesRow(instance_id: Uuid, node_id: Uuid, mesh_ip: String)
+}
+
+/// The instances whose runtime health is worth sampling: every one that is
+/// running or draining (a starting one has no BEAM to ask yet), with the node
+/// it runs on and that node's mesh address - where its node-agent listens.
+/// Nodes that are unreachable are left out: asking them would only time out.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn list_observable_instances(
+  db: pog.Connection,
+) -> Result(pog.Returned(ListObservableInstancesRow), pog.QueryError) {
+  let decoder = {
+    use instance_id <- decode.field(0, uuid_decoder())
+    use node_id <- decode.field(1, uuid_decoder())
+    use mesh_ip <- decode.field(2, decode.string)
+    decode.success(ListObservableInstancesRow(instance_id:, node_id:, mesh_ip:))
+  }
+
+  "-- The instances whose runtime health is worth sampling: every one that is
+-- running or draining (a starting one has no BEAM to ask yet), with the node
+-- it runs on and that node's mesh address - where its node-agent listens.
+-- Nodes that are unreachable are left out: asking them would only time out.
+select i.id as instance_id, i.node_id, n.mesh_ip
+from instances i
+join nodes n on n.id = i.node_id
+where i.status in ('running', 'draining')
+  and n.health_status <> 'unreachable'
+  and n.decommissioned_at is null
+order by i.started_at, i.id;
+"
+  |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
 /// A row you get from running the `list_organizations` query
 /// defined in `./src/control_plane/persistence/sql/list_organizations.sql`.
 ///

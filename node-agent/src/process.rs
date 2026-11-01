@@ -28,9 +28,10 @@ pub struct ProcessHandle {
 }
 
 impl ProcessHandle {
-    // Not read by this crate yet - useful for logging/diagnostics
-    // (:observer/:recon-style instrumentation is explicitly a later
-    // task this one feeds into, see docs/design.md).
+    // Not read by this crate yet - useful for logging/diagnostics. (The
+    // :observer/:recon-style runtime instrumentation turned out not to
+    // be about this OS process at all: it samples the BEAM *inside* the
+    // VM, which `observe.rs` relays - see control-plane/docs/node-observability.md.)
     #[allow(dead_code)]
     pub fn pid(&self) -> u32 {
         self.pid

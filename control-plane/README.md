@@ -100,6 +100,11 @@ supervision tree a stable shape before real behaviour lands.
   forwarding over pooled connections, sticky WebSockets, and how cold
   rolling deploys, hot upgrades and rollbacks play out (verified under
   load).
+- [`docs/node-observability.md`](docs/node-observability.md) — the runtime
+  health of every tenant BEAM node (processes, memory, reductions, mailboxes,
+  supervision tree): sampled in the guest, relayed by node-agent, collected
+  here; the snapshot schema, the overhead, and how it was checked against
+  `recon` and the observer backend.
 - [`docs/edge-failover.md`](docs/edge-failover.md) — what happens when a node
   goes bad: node health from the control plane, the edge's own circuit
   breaker, retrying safe requests elsewhere within a budget, slow-start rejoin,

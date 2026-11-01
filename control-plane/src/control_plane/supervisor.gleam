@@ -7,7 +7,10 @@ import control_plane/certs
 import control_plane/certs/scheduler as cert_scheduler
 import control_plane/clustering
 import control_plane/clustering/health
+import control_plane/deploy
+import control_plane/deploy/node_agent_client
 import control_plane/edge
+import control_plane/observe/collector as observe_collector
 import control_plane/persistence/db
 import control_plane/scheduling
 import gleam/erlang/process
@@ -39,6 +42,12 @@ pub fn start(
   |> supervisor.add(db.supervised(db_pool_name))
   |> supervisor.add(clustering.supervised(clustering_names))
   |> supervisor.add(health.supervised(db_pool_name, clustering_names.manager))
+  |> supervisor.add(
+    observe_collector.supervised(
+      pog.named_connection(db_pool_name),
+      fn(mesh_ip) { node_agent_client.client(mesh_ip, deploy.node_agent_port) },
+    ),
+  )
   |> supervisor.add(scheduling.supervised())
   |> supervisor.add(build.supervised())
   |> supervisor.add(api.supervised())

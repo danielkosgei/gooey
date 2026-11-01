@@ -142,3 +142,19 @@ jobs:
           NODE_AGENT_TEST_HOST: 127.0.0.1
           NODE_AGENT_TEST_PORT: "17777"
       - run: gleam format --check src test
+
+  # The guest observe agent against recon and the observer backend on a real
+  # node with known contents - control-plane/docs/node-observability.md §7.
+  # Separate from `test`: it needs only Erlang and hex.pm (recon is fetched
+  # and checked against a pinned sha256), none of the services above.
+  observe-ground-truth:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: control-plane
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+      - run: scripts/verify-observe.sh

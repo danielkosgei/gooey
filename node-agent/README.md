@@ -23,6 +23,11 @@ scheme), and the real verification that was run against a stand-in for
 - `src/vm_manager.rs` — the registry: start/stop/status, exit-event
   bookkeeping. Production VM launching is real (`FirecrackerLauncher`);
   tests inject a fake in its place (see `docs/design.md` for why).
+- `src/observe.rs` — relays runtime-health snapshots from a VM's own
+  observe agent (the BEAM's processes, memory, mailboxes, supervision tree;
+  sampled inside the guest, see
+  [`control-plane/docs/node-observability.md`](../control-plane/docs/node-observability.md))
+  for `GET /vms/:id/observe`.
 - `src/api.rs` — this agent's own local HTTP API: the interface a future
   scheduler (or a human, during development) drives it through.
 - `src/config.rs` — environment-variable configuration.

@@ -43,8 +43,14 @@ pub fn stage_guest_agent_compiles_the_agent_and_patches_entrypoint_test() {
   let assert Ok(patched) = simplifile.read(entrypoint_path)
   assert string.contains(
     patched,
-    "-eval \"gooey_upgrade_agent:start(), testapp@@main:run(testapp)\"",
+    "-eval \"gooey_upgrade_agent:start(), gooey_observe_agent:start(), testapp@@main:run(testapp)\"",
   )
+  let assert Ok(True) =
+    simplifile.is_file(release_dir <> "/gooey_agent/ebin/gooey_observe.beam")
+  let assert Ok(True) =
+    simplifile.is_file(
+      release_dir <> "/gooey_agent/ebin/gooey_observe_agent.beam",
+    )
 
   // Idempotent: staging an already-staged release dir a second time
   // doesn't double the prefix.
@@ -52,6 +58,22 @@ pub fn stage_guest_agent_compiles_the_agent_and_patches_entrypoint_test() {
     hot_upgrade.stage_guest_agent(release_dir, guest_agent_source_path)
   let assert Ok(patched_again) = simplifile.read(entrypoint_path)
   assert count_occurrences(patched_again, "gooey_upgrade_agent:start()") == 1
+  assert count_occurrences(patched_again, "gooey_observe_agent:start()") == 1
+
+  // A release staged before the observe agent existed gets just the
+  // missing half.
+  let assert Ok(Nil) =
+    simplifile.write(
+      entrypoint_path,
+      "#!/bin/sh
+exec erl -eval \"gooey_upgrade_agent:start(), testapp@@main:run(testapp)\" -noshell
+",
+    )
+  let assert Ok(Nil) =
+    hot_upgrade.stage_guest_agent(release_dir, guest_agent_source_path)
+  let assert Ok(upgraded) = simplifile.read(entrypoint_path)
+  assert count_occurrences(upgraded, "gooey_upgrade_agent:start()") == 1
+  assert count_occurrences(upgraded, "gooey_observe_agent:start()") == 1
 
   let _ = simplifile.delete(release_dir)
   Nil

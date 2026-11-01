@@ -19,11 +19,13 @@
 //// tested; wiring a real caller to it is the scheduler task's job" -
 //// this module is that caller.
 
+import control_plane/observe/snapshot
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
 import gleam/http/response.{type Response}
 import gleam/httpc
+import gleam/int
 import gleam/json.{type Json}
 import gleam/result
 import gleam/string
@@ -296,6 +298,77 @@ pub fn release_status(
     404 -> Error(NotFound)
     status -> Error(UnexpectedResponse(status, response.body))
   }
+}
+
+/// `GET /vms/:id/observe?since=<seq>&max=<n>&boot=<ms>`: the runtime-health
+/// snapshots the guest's observe agent holds that are newer than `since`, at
+/// most `max` (node-agent caps it). `boot` is the boot time of the node the
+/// caller last saw (0: none), so that after a restart the old cursor is
+/// ignored instead of hiding the new life's first snapshots. The batch
+/// carries the guest's bookkeeping
+/// (`latest`, `oldest`, `dropped`, `boot_ms`) beside the snapshots - see
+/// `observe/sink`, which turns that into gap and restart detection.
+/// `UnexpectedResponse(502, _)` is a guest whose observe agent is not
+/// reachable (not up yet, or a VM booted before it existed).
+pub fn observe(
+  client: Client,
+  vm_id: String,
+  since since: Int,
+  max max: Int,
+  boot boot: Int,
+) -> Result(snapshot.Batch, ClientError) {
+  observe_request(client, vm_id, "/observe", [
+    #("since", int.to_string(since)),
+    #("max", int.to_string(max)),
+    #("boot", int.to_string(boot)),
+  ])
+}
+
+/// `GET /vms/:id/observe/sample`: a snapshot taken now.
+pub fn observe_sample(
+  client: Client,
+  vm_id: String,
+) -> Result(snapshot.Batch, ClientError) {
+  observe_request(client, vm_id, "/observe/sample", [])
+}
+
+fn observe_request(
+  client: Client,
+  vm_id: String,
+  suffix: String,
+  query: List(#(String, String)),
+) -> Result(snapshot.Batch, ClientError) {
+  use response <- result.try(send_with_query(
+    client,
+    "/vms/" <> vm_id <> suffix,
+    query,
+  ))
+  case response.status {
+    200 ->
+      snapshot.decode_batch(response.body)
+      |> result.map_error(DecodeFailed)
+    404 -> Error(NotFound)
+    status -> Error(UnexpectedResponse(status, response.body))
+  }
+}
+
+fn send_with_query(
+  client: Client,
+  path: String,
+  query: List(#(String, String)),
+) -> Result(Response(String), ClientError) {
+  let req =
+    request.new()
+    |> request.set_method(http.Get)
+    |> request.set_scheme(http.Http)
+    |> request.set_host(client.host)
+    |> request.set_port(client.port)
+    |> request.set_path(path)
+    |> request.set_query(query)
+  httpc.configure()
+  |> httpc.timeout(client.timeout_ms)
+  |> httpc.dispatch(req)
+  |> result.map_error(fn(err) { RequestFailed(string.inspect(err)) })
 }
 
 fn encode_hot_upgrade_request(request: HotUpgradeRequest) -> Json {
