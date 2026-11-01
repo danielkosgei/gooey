@@ -9,6 +9,7 @@ mod hotupgrade;
 mod http;
 mod image_cache;
 mod network;
+mod observe;
 mod process;
 mod upgrade_sessions;
 mod vm_manager;

@@ -116,6 +116,31 @@ pub fn list_for_placement(
   }
 }
 
+/// An instance whose runtime health is worth sampling, and where to ask.
+pub type Observable {
+  Observable(instance_id: InstanceId, node_id: NodeId, mesh_ip: String)
+}
+
+/// Running or draining instances on nodes that are not unreachable (a
+/// starting one has no BEAM to ask yet) - what `observe/collector` polls.
+pub fn list_observable(
+  db: pog.Connection,
+) -> Result(List(Observable), PersistenceError) {
+  case sql.list_observable_instances(db) {
+    Ok(pog.Returned(_, rows)) ->
+      Ok(
+        list.map(rows, fn(row) {
+          Observable(
+            InstanceId(row.instance_id),
+            ids.NodeId(row.node_id),
+            row.mesh_ip,
+          )
+        }),
+      )
+    Error(err) -> Error(error.from_query_error(err))
+  }
+}
+
 /// Fleet-wide active-instance counts (status `Starting` or `Running` -
 /// anything actually holding capacity right now), keyed by node - what
 /// `control_plane/deploy.gleam` uses to resync the scheduler's capacity

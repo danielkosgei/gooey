@@ -11,6 +11,7 @@
 use crate::hotupgrade;
 use crate::image_cache::{ImageCache, ImageKind};
 use crate::http;
+use crate::observe;
 use crate::upgrade_sessions::Sessions;
 use crate::vm_manager::{VmConfig, VmError, VmManager, VmStatus};
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,15 @@ const GUEST_AGENT_PORT: u16 = 4499;
 const HOT_UPGRADE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The guest observe agent's fixed port - `?DEFAULT_PORT` in
+/// `control-plane/priv/guest_agent/gooey_observe_agent.erl`. Fixed for the
+/// same reason as `GUEST_AGENT_PORT`.
+const OBSERVE_AGENT_PORT: u16 = 4500;
+
+/// A fresh sample scans every process on the node, which takes longer on a
+/// busy one; the buffered read is quick. Both are bounded.
+const OBSERVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn serve(
     listener: TcpListener,
@@ -283,6 +293,85 @@ fn release_status(vm_id: &str, manager: &VmManager) -> (u16, Vec<u8>) {
     }
 }
 
+/// `GET /vms/:id/observe?since=<seq>&max=<n>&boot=<ms>`: runtime-health
+/// snapshots from the guest's observe agent, newer than `since` (default 0:
+/// all it has), at most `max` (default 5, at most `observe::MAX_BATCH`);
+/// `boot` is the boot time the caller last saw, so a restarted node's
+/// cursor is not trusted (see `observe::fetch`). The body
+/// carries the guest's bookkeeping (`latest`, `oldest`, `dropped`,
+/// `skipped`, `boot_ms`) so the reader can see gaps and restarts - see
+/// `observe.rs`.
+///
+/// `GET /vms/:id/observe/sample` takes a fresh snapshot now instead.
+///
+/// `404` if there is no such running VM; `502` if its observe agent cannot
+/// be reached (not running yet, or the VM booted before it existed).
+fn observe_vm(
+    vm_id: &str,
+    query: Option<&str>,
+    fresh: bool,
+    manager: &VmManager,
+) -> (u16, Vec<u8>) {
+    let guest_ip = match manager.guest_ip(vm_id) {
+        Some(ip) => ip,
+        None => return error(404, "no such running VM"),
+    };
+    let since = match query_param(query, "since") {
+        None => 0,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => return error(400, "since must be a non-negative integer"),
+        },
+    };
+    let max = match query_param(query, "max") {
+        None => 5,
+        Some(v) => match v.parse::<u32>() {
+            Ok(n) if n >= 1 => n,
+            _ => return error(400, "max must be a positive integer"),
+        },
+    };
+    let boot = match query_param(query, "boot") {
+        None => 0,
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => return error(400, "boot must be a non-negative integer"),
+        },
+    };
+    let batch = if fresh {
+        observe::sample_now(&guest_ip, OBSERVE_AGENT_PORT, OBSERVE_TIMEOUT)
+    } else {
+        observe::fetch(
+            &guest_ip,
+            OBSERVE_AGENT_PORT,
+            since,
+            max,
+            boot,
+            OBSERVE_TIMEOUT,
+        )
+    };
+    match batch {
+        Ok(batch) => json(
+            200,
+            &serde_json::json!({
+                "vm_id": vm_id,
+                "boot_ms": batch.boot_ms,
+                "latest": batch.latest,
+                "oldest": batch.oldest,
+                "dropped": batch.dropped,
+                "skipped": batch.skipped,
+                "snapshots": batch.snapshots,
+            }),
+        ),
+        Err(e) => error(502, &e.to_string()),
+    }
+}
+
+fn query_param<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
+    query?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
 fn route(
     request: &http::Request,
     manager: &VmManager,
@@ -303,6 +392,14 @@ fn route(
         ("POST", p) if p.starts_with("/vms/") && p.ends_with("/hot-downgrade") => {
             let vm_id = &p["/vms/".len()..p.len() - "/hot-downgrade".len()];
             hot_downgrade_vm(vm_id, &request.body, manager, sessions)
+        }
+        ("GET", p) if p.starts_with("/vms/") && p.ends_with("/observe/sample") => {
+            let vm_id = &p["/vms/".len()..p.len() - "/observe/sample".len()];
+            observe_vm(vm_id, query, true, manager)
+        }
+        ("GET", p) if p.starts_with("/vms/") && p.ends_with("/observe") => {
+            let vm_id = &p["/vms/".len()..p.len() - "/observe".len()];
+            observe_vm(vm_id, query, false, manager)
         }
         ("GET", p) if p.starts_with("/vms/") && p.ends_with("/release-status") => {
             release_status(&p["/vms/".len()..p.len() - "/release-status".len()], manager)
@@ -703,5 +800,76 @@ mod tests {
         assert!(upgrade_sent.ends_with("fake-hot-upgrade-package-bytes"));
         assert_eq!(received[1], b"STATUS\n");
         assert_eq!(received[2], b"DOWNGRADE myapp 1.0.1 1.0.0\n");
+    }
+
+    /// `GET /vms/:id/observe` relays to the guest's observe agent on its
+    /// fixed port (`OBSERVE_AGENT_PORT`) - one test, so nothing else in
+    /// the crate binds that port concurrently.
+    #[test]
+    fn observe_snapshots_are_relayed_from_the_guest_agent() {
+        let launcher = FakeLauncher {
+            binary: "sleep".to_string(),
+            args: vec!["30".to_string()],
+            guest_ip: Some("127.0.0.1".to_string()),
+        };
+        let manager = Arc::new(VmManager::new(Arc::new(launcher)));
+        manager.start_vm(config("vm-observe-1")).unwrap();
+        let (addr, _manager) = start_test_server_with_manager(manager);
+
+        // No such VM; a malformed cursor; a guest with nothing listening.
+        assert_eq!(request(addr, "GET", "/vms/nope/observe", b"").status, 404);
+        assert_eq!(
+            request(addr, "GET", "/vms/vm-observe-1/observe?since=banana", b"").status,
+            400
+        );
+        assert_eq!(
+            request(addr, "GET", "/vms/vm-observe-1/observe?max=0", b"").status,
+            400
+        );
+        let absent = request(addr, "GET", "/vms/vm-observe-1/observe", b"");
+        assert_eq!(absent.status, 502);
+
+        let guest_listener = TcpListener::bind(("127.0.0.1", OBSERVE_AGENT_PORT)).unwrap();
+        let guest = thread::spawn(move || {
+            let replies: [&[u8]; 2] = [
+                b"OK count=2 latest=9 oldest=4 boot=1700000000000 dropped=3 skipped=1\n\
+                  {\"seq\":8,\"process_count\":41}\n{\"seq\":9,\"process_count\":42}\n",
+                b"OK count=1 latest=10 oldest=5 boot=1700000000000 dropped=3 skipped=1\n\
+                  {\"seq\":10,\"process_count\":43}\n",
+            ];
+            let mut received = Vec::new();
+            for reply in replies {
+                let (mut conn, _) = guest_listener.accept().unwrap();
+                received.push(read_request_bytes(&mut conn));
+                conn.write_all(reply).unwrap();
+            }
+            received
+        });
+
+        let response = request(
+            addr,
+            "GET",
+            "/vms/vm-observe-1/observe?since=7&max=2&boot=1700000000000",
+            b"",
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["vm_id"], "vm-observe-1");
+        assert_eq!(body["latest"], 9);
+        assert_eq!(body["oldest"], 4);
+        assert_eq!(body["dropped"], 3);
+        assert_eq!(body["skipped"], 1);
+        assert_eq!(body["boot_ms"], 1_700_000_000_000u64);
+        assert_eq!(body["snapshots"].as_array().unwrap().len(), 2);
+        assert_eq!(body["snapshots"][1]["process_count"], 42);
+
+        let fresh = request(addr, "GET", "/vms/vm-observe-1/observe/sample", b"");
+        assert_eq!(fresh.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&fresh.body).unwrap();
+        assert_eq!(body["snapshots"][0]["seq"], 10);
+
+        let received = guest.join().unwrap();
+        assert_eq!(received[0], b"SNAPSHOTS 7 2 1700000000000\n");
+        assert_eq!(received[1], b"SAMPLE\n");
     }
 }

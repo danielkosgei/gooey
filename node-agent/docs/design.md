@@ -97,6 +97,18 @@ drive stays shared and read-only.
   every image on every start); clear the image cache directory once
   after upgrading node-agent.
 
+### 1e. Runtime instrumentation (:observer/:recon-style) is not collected here
+
+A task asked for this agent to sample the BEAM's supervision tree, process
+list, memory, reductions and mailbox lengths. This agent is not a BEAM node
+(§1a); the BEAM nodes are the tenant releases inside the VMs. So the sampler
+runs *there* (`control-plane/priv/guest_agent/gooey_observe*.erl`, started next
+to the hot-upgrade guest agent) and this agent only relays what it holds:
+`GET /vms/:id/observe?since=<seq>&max=<n>&boot=<ms>` reads the guest's bounded
+snapshot buffer by cursor, `GET /vms/:id/observe/sample` takes a fresh
+snapshot (`observe.rs`). The control plane polls it. Design, schema, overhead
+and verification: `control-plane/docs/node-observability.md`.
+
 ## 2. Architecture
 
 ```

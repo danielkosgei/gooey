@@ -141,7 +141,7 @@ pub type StageError {
 /// directory, so entrypoint.sh's own `-pa "$BASE"/*/ebin` glob picks it
 /// up with **no path changes needed at all**. The one edit this makes
 /// to `entrypoint.sh` itself: prepending `gooey_upgrade_agent:start(), `
-/// to its `-eval` argument, so the agent starts (and returns
+/// and `gooey_observe_agent:start(), ` to its `-eval` argument, so the agent starts (and returns
 /// immediately - see that module's own `start/0`) before
 /// `$PACKAGE@@main:run($PACKAGE)` takes over the same `-eval`
 /// expression. Idempotent: safe to call again on a `release_dir`
@@ -207,6 +207,12 @@ const eval_needle = "-eval \""
 
 const agent_start_prefix = "gooey_upgrade_agent:start(), "
 
+/// Starts the observe sampler (`priv/guest_agent/gooey_observe_agent.erl`,
+/// docs/node-observability.md) right after the upgrade agent. Its `start/0`
+/// never raises and returns at once, so a failure to observe cannot stop
+/// the release from booting.
+const observe_start_prefix = "gooey_observe_agent:start(), "
+
 fn patch_entrypoint(release_dir: String) -> Result(Nil, StageError) {
   let path = release_dir <> "/entrypoint.sh"
   use content <- result.try(
@@ -215,24 +221,39 @@ fn patch_entrypoint(release_dir: String) -> Result(Nil, StageError) {
       EntrypointNotFound(simplifile.describe_error(err))
     }),
   )
-  case string.contains(content, agent_start_prefix) {
-    True -> Ok(Nil)
-    False ->
-      case string.contains(content, eval_needle) {
-        False -> Error(EntrypointMissingEvalLine)
-        True -> {
-          let patched =
-            string.replace(
+  // Two independent, idempotent steps: an entrypoint staged before the
+  // observe agent existed has the first prefix and gets only the second.
+  use with_upgrade <- result.try(
+    case string.contains(content, agent_start_prefix) {
+      True -> Ok(content)
+      False ->
+        case string.contains(content, eval_needle) {
+          False -> Error(EntrypointMissingEvalLine)
+          True ->
+            Ok(string.replace(
               content,
               eval_needle,
               eval_needle <> agent_start_prefix,
-            )
-          simplifile.write(path, patched)
-          |> result.map_error(fn(err) {
-            EntrypointWriteFailed(simplifile.describe_error(err))
-          })
+            ))
         }
-      }
+    },
+  )
+  let patched = case string.contains(with_upgrade, observe_start_prefix) {
+    True -> with_upgrade
+    False ->
+      string.replace(
+        with_upgrade,
+        agent_start_prefix,
+        agent_start_prefix <> observe_start_prefix,
+      )
+  }
+  case patched == content {
+    True -> Ok(Nil)
+    False ->
+      simplifile.write(path, patched)
+      |> result.map_error(fn(err) {
+        EntrypointWriteFailed(simplifile.describe_error(err))
+      })
   }
 }
 
