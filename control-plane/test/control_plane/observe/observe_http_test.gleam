@@ -12,6 +12,7 @@ import control_plane/observe/store
 import control_plane/persistence/db
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process.{type Pid, type Subject}
+import gleam/option.{None}
 import gleam/string
 import pog
 
@@ -66,7 +67,11 @@ pub fn the_listener_answers_routes_over_http_test() {
     store.write(conn, [#(vm, snap(1, boot)), #(vm, snap(2, boot))])
 
   let assert Ok(#(owner, port)) =
-    observe_http.listen(conn, observe_http.Config(bind: "127.0.0.1", port: 0))
+    observe_http.listen(
+      conn,
+      process.new_subject(),
+      observe_http.Config(bind: "127.0.0.1", port: 0, web_root: None),
+    )
 
   let fleet = request(port, get_request("/observe/vms"))
   assert string.contains(fleet, "HTTP/1.1 200")
@@ -115,7 +120,11 @@ pub fn an_open_event_stream_delivers_snapshots_as_they_arrive_test() {
     store.write(conn, [#(vm, snap(1, boot)), #(vm, snap(2, boot))])
 
   let assert Ok(#(owner, port)) =
-    observe_http.listen(conn, observe_http.Config(bind: "127.0.0.1", port: 0))
+    observe_http.listen(
+      conn,
+      process.new_subject(),
+      observe_http.Config(bind: "127.0.0.1", port: 0, web_root: None),
+    )
 
   // A reader that has seen seq 1 and is waiting for what comes next.
   let path = "/observe/vms/" <> vm <> "/events"

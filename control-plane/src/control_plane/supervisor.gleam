@@ -12,6 +12,7 @@ import control_plane/deploy/node_agent_client
 import control_plane/edge
 import control_plane/observe/collector as observe_collector
 import control_plane/observe/http as observe_http
+import control_plane/observe/watch as observe_watch
 import control_plane/persistence/db
 import control_plane/scheduling
 import gleam/erlang/process
@@ -37,24 +38,34 @@ import pog
 ///
 /// `observe_http` is where the observability query API listens (see
 /// `observe/http`); it is a parameter so tests can take an ephemeral port.
+/// `observe_watch_name`, like the other names, is created once at startup:
+/// the API's WebSocket connections reach the watch actor by it.
 pub fn start(
   db_pool_name: process.Name(pog.Message),
   clustering_names: clustering.Names,
   cert_scheduler_name: process.Name(cert_scheduler.Message),
+  observe_watch_name: process.Name(observe_watch.Message),
   observe_http: observe_http.Config,
 ) -> actor.StartResult(Supervisor) {
+  let node_agent = fn(mesh_ip) {
+    node_agent_client.client(mesh_ip, deploy.node_agent_port)
+  }
   supervisor.new(supervisor.OneForOne)
   |> supervisor.add(db.supervised(db_pool_name))
   |> supervisor.add(clustering.supervised(clustering_names))
   |> supervisor.add(health.supervised(db_pool_name, clustering_names.manager))
-  |> supervisor.add(
-    observe_collector.supervised(
-      pog.named_connection(db_pool_name),
-      fn(mesh_ip) { node_agent_client.client(mesh_ip, deploy.node_agent_port) },
-    ),
-  )
+  |> supervisor.add(observe_collector.supervised(
+    pog.named_connection(db_pool_name),
+    node_agent,
+  ))
+  |> supervisor.add(observe_watch.supervised(
+    observe_watch_name,
+    pog.named_connection(db_pool_name),
+    node_agent,
+  ))
   |> supervisor.add(observe_http.supervised(
     pog.named_connection(db_pool_name),
+    observe_watch.named(observe_watch_name),
     observe_http,
   ))
   |> supervisor.add(scheduling.supervised())

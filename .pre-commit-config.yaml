@@ -44,6 +44,13 @@ repos:
         files: ^edge-proxy/.*\.gleam$
         pass_filenames: false
 
+      - id: gleam-format-web
+        name: gleam format --check (web)
+        language: system
+        entry: bash -c 'cd web && gleam format --check src test'
+        files: ^web/.*\.gleam$
+        pass_filenames: false
+
       - id: cargo-fmt-node-agent
         name: cargo fmt --check (node-agent)
         language: system

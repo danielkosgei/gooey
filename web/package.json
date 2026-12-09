@@ -1,0 +1,14 @@
+{
+  "name": "gooey-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "gleam build && node scripts/build.mjs",
+    "test": "gleam test",
+    "e2e": "npm run build && playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "esbuild": "0.28.2"
+  }
+}

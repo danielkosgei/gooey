@@ -103,6 +103,7 @@ reply is JSON; errors are `{"error": "..."}` with 400, 404, 405 or 503.
 | `/observe/vms/:vm/snapshots` | `limit` (1..100, default 10) | `{"vm_id", "cursor", "snapshots": [...]}`: the newest `limit`, oldest first |
 | `/observe/vms/:vm/snapshots` | `boot`, `after`, `limit` (1..200, default 50) | the snapshots after the cursor `(boot, after)`, oldest first, and the `cursor` to send next time |
 | `/observe/vms/:vm/events` | header `Last-Event-ID` | a server-sent event stream, below |
+| `/observe/vms/:vm/live` | a WebSocket upgrade | live snapshots of a watched VM, about once a second: §3, "Watching" |
 
 **Polling.** A client keeps the `cursor` it was given and asks for
 `snapshots?boot=..&after=..`. A restart is not a special case: a cursor from
@@ -129,8 +130,49 @@ application names, tree shape).
 From a change on a node to the API: up to one guest interval (5 s) until the
 node samples it, up to one collector poll (5 s) until it is stored, and for an
 SSE client up to one stream check (2 s). So 12 s at worst, about 6 s on
-average. Faster updates for a VM someone is watching are part of the
-supervision-tree view, not of storage.
+average. That is fine for history, and too slow to watch a process crash and
+restart, so a VM someone is watching is sampled on its own path:
+
+### Watching
+
+`observe/watch` is an actor that keeps, per VM, who is watching it: the
+WebSocket connections on `/observe/vms/:vm/live`. While a VM has at least one,
+it asks the VM's node-agent for a snapshot taken now
+(`GET /vms/:id/observe/sample`, the guest agent's `SAMPLE`) and sends it to
+every watcher, then does it again an interval later: **1 s**, measured from
+when the request started. Nobody watching, no requests: the VM is back to its
+own 5 s clock and the collector.
+
+* **Frames** are JSON text, one per message:
+  `{"type": "snapshot", "source": "live" | "stored", "vm_id", "interval_ms", "snapshot": {...}}`,
+  or `{"type": "error", "vm_id", "error"}` when the VM is not running on a
+  reachable node or its agent did not answer (sampling goes on, so a VM that
+  comes back is picked up). A new watcher is sent the newest live frame at
+  once, or the newest stored snapshot (`source: "stored"`) if there is none
+  yet, so its view is not empty while the first sample is taken.
+* **Cost.** One sample per watched VM per interval, whatever the number of
+  watchers. A sample on request is a full scan, which the guest's own
+  duty-cycle governor does not limit, so the same budget is kept here: the
+  next request waits at least `scan_us * 100 / 5` (5% of a core). A node
+  whose scan takes 50 ms is still sampled every second; one whose scan takes
+  320 ms (about 100,000 processes) every 6.4 s, and each frame says the
+  interval in force.
+* **Failures.** A sampler is a process of its own, monitored: one that
+  crashes or hangs is a failed sample, never a watch stuck forever. Watchers
+  are monitored too, so a closed tab stops the sampling.
+* **Origin.** A browser lets any page open a WebSocket to any host, and the
+  API has no authentication, so `/live` accepts a socket opened by a page only
+  if the page is from this same host and port (its `Origin`). Clients that
+  are not browsers send no `Origin` and are let through, as for the rest of
+  the API.
+
+From a crash on the node to the browser is then at most one interval plus a
+sample's round trip. The web UI's end-to-end test (`web/e2e/`) measures it on
+a real BEAM node: under 1.1 s (budget 2 s); see `web/README.md`.
+
+The same listener serves the web UI from `CONTROL_PLANE_WEB_ROOT` when that
+names a directory (the built `web/dist`), so the UI, the API and the socket
+share one origin.
 
 ## 4. Latency, 50 VMs
 
@@ -212,8 +254,10 @@ to the covering index and the rollups.
   for the `body` column
 * `src/control_plane/observe/query.gleam`: the routes
 * `src/control_plane/observe/http.gleam`, `control_plane_observe_http.erl`:
-  the listener and the event stream
+  the listener, the event stream, the `/live` WebSocket and the web UI files
 * `src/control_plane/observe/collector.gleam`: writing after each poll,
   retrying, pruning
+* `src/control_plane/observe/watch.gleam`, `control_plane_observe_watch_ffi.erl`:
+  sampling watched VMs every second, and the frames the `/live` socket sends
 * `scripts/bench_observe_query.sh`, `scripts/bench_observe_query_serve.erl`:
   the benchmark

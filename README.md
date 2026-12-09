@@ -57,7 +57,7 @@ towards staying merged for now.
 | Node agent | [`node-agent/`](node-agent/) | Rust | In progress | Firecracker microVM lifecycle (boot/stop/monitor, image cache, tap networking) is implemented; receiving placement decisions from the control plane isn't wired up yet (exposes its own HTTP API for that instead of distributed Erlang - see [its docs](node-agent/docs/design.md)). Will eventually absorb the [`wireguard/`](wireguard/) bootstrap/reconcile prototype. |
 | CLI | [`cli/`](cli/) | Rust | Placeholder | Developer-facing CLI for the control-plane API (deploys, logs, project management). |
 | Image pipeline | [`image-pipeline/`](image-pipeline/) | Rust + shell/Docker | In progress | Builds the minimal kernel + rootfs image node-agent boots every Firecracker microVM from (init process, reproducible kernel/rootfs builds, size/boot-time verification). See [its docs](image-pipeline/docs/design.md). |
-| Web UI | [`web/`](web/) | Undecided | Placeholder | Dashboard for orgs/projects/apps/deploys. Stack not yet chosen — see [`web/README.md`](web/README.md). |
+| Web UI | [`web/`](web/) | Gleam (JavaScript) + Lustre | Live supervision-tree view | Dashboard for orgs/projects/apps/deploys. Today: the live supervision tree of a VM's applications - see [`web/README.md`](web/README.md). |
 
 "Placeholder" means: the directory exists, the toolchain builds a
 `Hello, world!`-equivalent binary, and shared formatting/linting is wired
@@ -77,6 +77,7 @@ in `node-agent/` once that's built. See its own README and
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose (runs `control-plane/`'s Postgres for local dev/tests)
 - [Rust](https://www.rust-lang.org/tools/install) via `rustup` (for `node-agent/`, `cli/`)
 - [Go](https://go.dev/dl/) 1.24+, Linux only (installs Pebble for `control-plane/`'s certificate tests - see [`control-plane/docs/edge-tls.md`](control-plane/docs/edge-tls.md#testing))
+- [Node.js](https://nodejs.org/) 22+ (for `web/`'s bundler and end-to-end tests)
 - [pre-commit](https://pre-commit.com/#install) (for the shared git hooks below)
 
 ## Quickstart
@@ -94,6 +95,7 @@ pre-commit install
 (cd edge-proxy && cargo build && cargo test)
 (cd node-agent && cargo build && cargo test)
 (cd cli && cargo build && cargo test)
+(cd web && npm ci && npm run build && npm test)
 ```
 
 ## Per-component commands
@@ -134,9 +136,19 @@ cargo fmt -- --check       # check formatting (cargo fmt to fix)
 cargo clippy --all-targets -- -D warnings  # lint
 ```
 
-### web
+### web (Gleam + Lustre)
 
-Not yet built — see [`web/README.md`](web/README.md).
+Unit tests need nothing running; the end-to-end test needs the control
+plane's Postgres (see [`web/README.md`](web/README.md#end-to-end-test)).
+
+```sh
+cd web
+npm ci                    # esbuild, Playwright
+npm run build             # gleam build + bundle into dist/
+npm test                  # unit tests
+gleam format --check src test
+npm run e2e               # Playwright against a real BEAM node and the control plane
+```
 
 ## Shared tooling
 
