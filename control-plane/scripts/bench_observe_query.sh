@@ -3,10 +3,10 @@
 # against a seeded database: BENCH_VMS simulated VMs (default 50), each with 7
 # days of samples at 5 s and the last hour of snapshot bodies. Every endpoint
 # is hit BENCH_REQUESTS times at concurrency 1 and 10; each request is timed by
-# curl, end to end over HTTP on 127.0.0.1 (the SSE row is time to the first
-# event, not the whole stream).
+# an Erlang client (bench_observe_query_serve.erl), end to end over HTTP on
+# 127.0.0.1 (the SSE row is time to the first event, not the whole stream).
 #
-# Needs gleam, erl/erlc (OTP 27+), curl, and the control-plane Postgres from
+# Needs gleam, erl/erlc (OTP 27+), curl (to wait for the server), and the control-plane Postgres from
 # docker-compose.yml. Uses the database BENCH_DB (default gooey_bench), whose
 # observe tables are truncated and re-seeded on every run.
 set -euo pipefail
