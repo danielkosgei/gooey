@@ -1,4 +1,5 @@
 import control_plane/clustering
+import control_plane/observe/http as observe_http
 import control_plane/supervisor
 import gleam/erlang/process
 
@@ -15,6 +16,9 @@ pub fn starts_test() {
       db_pool_name,
       clustering_names,
       process.new_name("supervisor_test_cert_scheduler"),
+      // Port 0: an ephemeral port, so tests never collide with a running
+      // control plane on the default one.
+      observe_http.Config(bind: "127.0.0.1", port: 0),
     )
   process.send_exit(started.pid)
 }

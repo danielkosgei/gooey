@@ -105,6 +105,10 @@ supervision tree a stable shape before real behaviour lands.
   supervision tree): sampled in the guest, relayed by node-agent, collected
   here; the snapshot schema, the overhead, and how it was checked against
   `recon` and the observer backend.
+- [`docs/observe-storage.md`](docs/observe-storage.md) — where that runtime
+  health is kept (Postgres: samples, rollups, snapshot bodies, retention) and
+  the query API the web UI polls or subscribes to, with its measured latency
+  for 50 VMs.
 - [`docs/edge-failover.md`](docs/edge-failover.md) — what happens when a node
   goes bad: node health from the control plane, the edge's own circuit
   breaker, retrying safe requests elsewhere within a budget, slow-start rejoin,

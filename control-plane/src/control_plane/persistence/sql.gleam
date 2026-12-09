@@ -5,6 +5,7 @@
 ////
 
 import gleam/dynamic/decode
+import gleam/json.{type Json}
 import gleam/option.{type Option}
 import gleam/time/timestamp.{type Timestamp}
 import pog
@@ -3124,6 +3125,736 @@ where i.status in ('starting', 'running', 'draining')
 order by i.started_at, i.id;
 "
   |> pog.query
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `observe_fleet_latest` query
+/// defined in `./src/control_plane/persistence/sql/observe_fleet_latest.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ObserveFleetLatestRow {
+  ObserveFleetLatestRow(
+    vm_id: String,
+    boot_ms: Int,
+    seq: Int,
+    taken_at_ms: Int,
+    memory_total: Option(Int),
+    memory_processes: Option(Int),
+    memory_binary: Option(Int),
+    memory_ets: Option(Int),
+    process_count: Option(Int),
+    run_queue: Option(Int),
+    port_count: Option(Int),
+    reductions_delta: Option(Int),
+    max_message_queue_len: Option(Int),
+    scan_us: Option(Int),
+    interval_ms_effective: Option(Int),
+    dropped_total: Option(Int),
+    skipped_ticks_total: Option(Int),
+  )
+}
+
+/// The newest sample of every VM that has sampled since `$1` (unix ms): the
+/// fleet overview. A VM that has gone quiet drops out of it.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_fleet_latest(
+  db: pog.Connection,
+  arg_1: Int,
+) -> Result(pog.Returned(ObserveFleetLatestRow), pog.QueryError) {
+  let decoder = {
+    use vm_id <- decode.field(0, decode.string)
+    use boot_ms <- decode.field(1, decode.int)
+    use seq <- decode.field(2, decode.int)
+    use taken_at_ms <- decode.field(3, decode.int)
+    use memory_total <- decode.field(4, decode.optional(decode.int))
+    use memory_processes <- decode.field(5, decode.optional(decode.int))
+    use memory_binary <- decode.field(6, decode.optional(decode.int))
+    use memory_ets <- decode.field(7, decode.optional(decode.int))
+    use process_count <- decode.field(8, decode.optional(decode.int))
+    use run_queue <- decode.field(9, decode.optional(decode.int))
+    use port_count <- decode.field(10, decode.optional(decode.int))
+    use reductions_delta <- decode.field(11, decode.optional(decode.int))
+    use max_message_queue_len <- decode.field(12, decode.optional(decode.int))
+    use scan_us <- decode.field(13, decode.optional(decode.int))
+    use interval_ms_effective <- decode.field(14, decode.optional(decode.int))
+    use dropped_total <- decode.field(15, decode.optional(decode.int))
+    use skipped_ticks_total <- decode.field(16, decode.optional(decode.int))
+    decode.success(ObserveFleetLatestRow(
+      vm_id:,
+      boot_ms:,
+      seq:,
+      taken_at_ms:,
+      memory_total:,
+      memory_processes:,
+      memory_binary:,
+      memory_ets:,
+      process_count:,
+      run_queue:,
+      port_count:,
+      reductions_delta:,
+      max_message_queue_len:,
+      scan_us:,
+      interval_ms_effective:,
+      dropped_total:,
+      skipped_ticks_total:,
+    ))
+  }
+
+  "-- The newest sample of every VM that has sampled since `$1` (unix ms): the
+-- fleet overview. A VM that has gone quiet drops out of it.
+select distinct on (vm_id)
+  vm_id,
+  boot_ms,
+  seq,
+  (extract(epoch from taken_at) * 1000)::bigint as taken_at_ms,
+  memory_total,
+  memory_processes,
+  memory_binary,
+  memory_ets,
+  process_count,
+  run_queue,
+  port_count,
+  reductions_delta,
+  max_message_queue_len,
+  scan_us,
+  interval_ms_effective,
+  dropped_total,
+  skipped_ticks_total
+from observe_samples
+where taken_at >= timestamp 'epoch' + $1::bigint * interval '1 millisecond'
+order by vm_id, taken_at desc;
+"
+  |> pog.query
+  |> pog.parameter(pog.int(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `observe_latest_body` query
+/// defined in `./src/control_plane/persistence/sql/observe_latest_body.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ObserveLatestBodyRow {
+  ObserveLatestBodyRow(body: String)
+}
+
+/// The newest snapshot body of one VM as JSON text, if it has one.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_latest_body(
+  db: pog.Connection,
+  vm_id: String,
+) -> Result(pog.Returned(ObserveLatestBodyRow), pog.QueryError) {
+  let decoder = {
+    use body <- decode.field(0, decode.string)
+    decode.success(ObserveLatestBodyRow(body:))
+  }
+
+  "-- The newest snapshot body of one VM as JSON text, if it has one.
+select body::text as body
+from observe_snapshots
+where vm_id = $1
+order by boot_ms desc, seq desc
+limit 1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(vm_id))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// Deletes the rollups of periods that began before `$1` (unix ms): the same
+/// horizon as the samples they summarise.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_prune_rollups(
+  db: pog.Connection,
+  arg_1: Int,
+) -> Result(pog.Returned(Nil), pog.QueryError) {
+  let decoder = decode.map(decode.dynamic, fn(_) { Nil })
+
+  "-- Deletes the rollups of periods that began before `$1` (unix ms): the same
+-- horizon as the samples they summarise.
+delete from observe_rollups
+where bucket < timestamp 'epoch' + $1::bigint * interval '1 millisecond';
+"
+  |> pog.query
+  |> pog.parameter(pog.int(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// Deletes the samples taken before `$1` (unix ms): the retention horizon.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_prune_samples(
+  db: pog.Connection,
+  arg_1: Int,
+) -> Result(pog.Returned(Nil), pog.QueryError) {
+  let decoder = decode.map(decode.dynamic, fn(_) { Nil })
+
+  "-- Deletes the samples taken before `$1` (unix ms): the retention horizon.
+delete from observe_samples
+where taken_at < timestamp 'epoch' + $1::bigint * interval '1 millisecond';
+"
+  |> pog.query
+  |> pog.parameter(pog.int(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// Deletes the snapshot bodies taken before `$1` (unix ms): the retention
+/// horizon for bodies, which is shorter than for samples.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_prune_snapshots(
+  db: pog.Connection,
+  arg_1: Int,
+) -> Result(pog.Returned(Nil), pog.QueryError) {
+  let decoder = decode.map(decode.dynamic, fn(_) { Nil })
+
+  "-- Deletes the snapshot bodies taken before `$1` (unix ms): the retention
+-- horizon for bodies, which is shorter than for samples.
+delete from observe_snapshots
+where taken_at < timestamp 'epoch' + $1::bigint * interval '1 millisecond';
+"
+  |> pog.query
+  |> pog.parameter(pog.int(arg_1))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `observe_series` query
+/// defined in `./src/control_plane/persistence/sql/observe_series.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ObserveSeriesRow {
+  ObserveSeriesRow(
+    bucket_ms: Int,
+    samples: Int,
+    memory_total_avg: Option(Float),
+    memory_total_max: Option(Int),
+    memory_processes_avg: Option(Float),
+    memory_processes_max: Option(Int),
+    memory_binary_avg: Option(Float),
+    memory_binary_max: Option(Int),
+    memory_ets_avg: Option(Float),
+    memory_ets_max: Option(Int),
+    process_count_avg: Option(Float),
+    process_count_max: Option(Int),
+    run_queue_avg: Option(Float),
+    run_queue_max: Option(Int),
+    port_count_avg: Option(Float),
+    port_count_max: Option(Int),
+    reductions_delta_avg: Option(Float),
+    reductions_delta_max: Option(Int),
+    max_message_queue_len_avg: Option(Float),
+    max_message_queue_len_max: Option(Int),
+    scan_us_avg: Option(Float),
+    scan_us_max: Option(Int),
+    interval_ms_effective_avg: Option(Float),
+    interval_ms_effective_max: Option(Int),
+    dropped_total_avg: Option(Float),
+    dropped_total_max: Option(Int),
+    skipped_ticks_total_avg: Option(Float),
+    skipped_ticks_total_max: Option(Int),
+  )
+}
+
+/// One VM's samples in `[$3, $4)` (unix ms), grouped into buckets `$2` ms
+/// wide, each metric as its average and its maximum over the bucket. Buckets
+/// are aligned to the epoch, so two requests with the same step line up.
+/// Only buckets that have samples come back; the caller fills in the rest.
+///
+/// `$5` is the rollup period to read whole periods from (60000, 600000 or
+/// 3600000; see the observe_rollups migration), or 0 to read raw samples
+/// only. It must divide `$2`, so every period falls in exactly one bucket. The
+/// periods that lie wholly inside the window come from `observe_rollups`; the
+/// partial ones at either end come from `observe_samples`. The averages are
+/// sum / count in both cases, so the answer is the same whichever period is
+/// used.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_series(
+  db: pog.Connection,
+  r_vm_id: String,
+  arg_2: Int,
+  arg_3: Int,
+  arg_4: Int,
+  arg_5: Int,
+) -> Result(pog.Returned(ObserveSeriesRow), pog.QueryError) {
+  let decoder = {
+    use bucket_ms <- decode.field(0, decode.int)
+    use samples <- decode.field(1, decode.int)
+    use memory_total_avg <- decode.field(2, decode.optional(decode.float))
+    use memory_total_max <- decode.field(3, decode.optional(decode.int))
+    use memory_processes_avg <- decode.field(4, decode.optional(decode.float))
+    use memory_processes_max <- decode.field(5, decode.optional(decode.int))
+    use memory_binary_avg <- decode.field(6, decode.optional(decode.float))
+    use memory_binary_max <- decode.field(7, decode.optional(decode.int))
+    use memory_ets_avg <- decode.field(8, decode.optional(decode.float))
+    use memory_ets_max <- decode.field(9, decode.optional(decode.int))
+    use process_count_avg <- decode.field(10, decode.optional(decode.float))
+    use process_count_max <- decode.field(11, decode.optional(decode.int))
+    use run_queue_avg <- decode.field(12, decode.optional(decode.float))
+    use run_queue_max <- decode.field(13, decode.optional(decode.int))
+    use port_count_avg <- decode.field(14, decode.optional(decode.float))
+    use port_count_max <- decode.field(15, decode.optional(decode.int))
+    use reductions_delta_avg <- decode.field(16, decode.optional(decode.float))
+    use reductions_delta_max <- decode.field(17, decode.optional(decode.int))
+    use max_message_queue_len_avg <- decode.field(
+      18,
+      decode.optional(decode.float),
+    )
+    use max_message_queue_len_max <- decode.field(
+      19,
+      decode.optional(decode.int),
+    )
+    use scan_us_avg <- decode.field(20, decode.optional(decode.float))
+    use scan_us_max <- decode.field(21, decode.optional(decode.int))
+    use interval_ms_effective_avg <- decode.field(
+      22,
+      decode.optional(decode.float),
+    )
+    use interval_ms_effective_max <- decode.field(
+      23,
+      decode.optional(decode.int),
+    )
+    use dropped_total_avg <- decode.field(24, decode.optional(decode.float))
+    use dropped_total_max <- decode.field(25, decode.optional(decode.int))
+    use skipped_ticks_total_avg <- decode.field(
+      26,
+      decode.optional(decode.float),
+    )
+    use skipped_ticks_total_max <- decode.field(27, decode.optional(decode.int))
+    decode.success(ObserveSeriesRow(
+      bucket_ms:,
+      samples:,
+      memory_total_avg:,
+      memory_total_max:,
+      memory_processes_avg:,
+      memory_processes_max:,
+      memory_binary_avg:,
+      memory_binary_max:,
+      memory_ets_avg:,
+      memory_ets_max:,
+      process_count_avg:,
+      process_count_max:,
+      run_queue_avg:,
+      run_queue_max:,
+      port_count_avg:,
+      port_count_max:,
+      reductions_delta_avg:,
+      reductions_delta_max:,
+      max_message_queue_len_avg:,
+      max_message_queue_len_max:,
+      scan_us_avg:,
+      scan_us_max:,
+      interval_ms_effective_avg:,
+      interval_ms_effective_max:,
+      dropped_total_avg:,
+      dropped_total_max:,
+      skipped_ticks_total_avg:,
+      skipped_ticks_total_max:,
+    ))
+  }
+
+  "-- One VM's samples in `[$3, $4)` (unix ms), grouped into buckets `$2` ms
+-- wide, each metric as its average and its maximum over the bucket. Buckets
+-- are aligned to the epoch, so two requests with the same step line up.
+-- Only buckets that have samples come back; the caller fills in the rest.
+--
+-- `$5` is the rollup period to read whole periods from (60000, 600000 or
+-- 3600000; see the observe_rollups migration), or 0 to read raw samples
+-- only. It must divide `$2`, so every period falls in exactly one bucket. The
+-- periods that lie wholly inside the window come from `observe_rollups`; the
+-- partial ones at either end come from `observe_samples`. The averages are
+-- sum / count in both cases, so the answer is the same whichever period is
+-- used.
+with bounds as (
+  select
+    timestamp 'epoch' + $3::bigint * interval '1 millisecond' as window_from,
+    timestamp 'epoch' + $4::bigint * interval '1 millisecond' as window_to,
+    case when $5::bigint > 0
+      then timestamp 'epoch' + (($3::bigint + $5::bigint - 1) / $5::bigint) * $5::bigint * interval '1 millisecond'
+      else timestamp 'epoch' + $4::bigint * interval '1 millisecond'
+    end as whole_from,
+    case when $5::bigint > 0
+      then timestamp 'epoch' + ($4::bigint / $5::bigint) * $5::bigint * interval '1 millisecond'
+      else timestamp 'epoch' + $4::bigint * interval '1 millisecond'
+    end as whole_to
+),
+-- The rest of the window, read from the samples: before the first whole
+-- period, and after the last (all of it when there is no whole period). Two
+-- plain ranges, so each is an index-only scan of `observe_samples_by_vm_time`.
+ranges as (
+  select b.window_from as lo, least(b.whole_from, b.window_to) as hi
+  from bounds as b
+  union all
+  select greatest(b.whole_to, b.whole_from), b.window_to
+  from bounds as b
+),
+parts as (
+  -- Whole periods, from the rollups.
+  select
+    r.bucket as at,
+    r.samples,
+    r.memory_total_sum, r.memory_total_n, r.memory_total_max,
+    r.memory_processes_sum, r.memory_processes_n, r.memory_processes_max,
+    r.memory_binary_sum, r.memory_binary_n, r.memory_binary_max,
+    r.memory_ets_sum, r.memory_ets_n, r.memory_ets_max,
+    r.process_count_sum, r.process_count_n, r.process_count_max,
+    r.run_queue_sum, r.run_queue_n, r.run_queue_max,
+    r.port_count_sum, r.port_count_n, r.port_count_max,
+    r.reductions_delta_sum, r.reductions_delta_n, r.reductions_delta_max,
+    r.max_message_queue_len_sum, r.max_message_queue_len_n, r.max_message_queue_len_max,
+    r.scan_us_sum, r.scan_us_n, r.scan_us_max,
+    r.interval_ms_effective_sum, r.interval_ms_effective_n, r.interval_ms_effective_max,
+    r.dropped_total_sum, r.dropped_total_n, r.dropped_total_max,
+    r.skipped_ticks_total_sum, r.skipped_ticks_total_n, r.skipped_ticks_total_max
+  from observe_rollups as r
+  cross join bounds as b
+  where r.vm_id = $1
+    and r.period_ms = $5::bigint
+    and r.bucket >= b.whole_from
+    and r.bucket < b.whole_to
+  union all
+  select
+    s.taken_at,
+    1,
+    s.memory_total, (s.memory_total is not null)::int, s.memory_total,
+    s.memory_processes, (s.memory_processes is not null)::int, s.memory_processes,
+    s.memory_binary, (s.memory_binary is not null)::int, s.memory_binary,
+    s.memory_ets, (s.memory_ets is not null)::int, s.memory_ets,
+    s.process_count, (s.process_count is not null)::int, s.process_count,
+    s.run_queue, (s.run_queue is not null)::int, s.run_queue,
+    s.port_count, (s.port_count is not null)::int, s.port_count,
+    s.reductions_delta, (s.reductions_delta is not null)::int, s.reductions_delta,
+    s.max_message_queue_len, (s.max_message_queue_len is not null)::int, s.max_message_queue_len,
+    s.scan_us, (s.scan_us is not null)::int, s.scan_us,
+    s.interval_ms_effective, (s.interval_ms_effective is not null)::int, s.interval_ms_effective,
+    s.dropped_total, (s.dropped_total is not null)::int, s.dropped_total,
+    s.skipped_ticks_total, (s.skipped_ticks_total is not null)::int, s.skipped_ticks_total
+  from ranges as g
+  join observe_samples as s
+    on s.vm_id = $1
+    and s.taken_at >= g.lo
+    and s.taken_at < g.hi
+)
+select
+  (extract(epoch from date_bin($2::bigint * interval '1 millisecond', at, timestamp 'epoch')) * 1000)::bigint as bucket_ms,
+  sum(samples)::bigint as samples,
+  (sum(memory_total_sum)::numeric / nullif(sum(memory_total_n), 0))::float8 as \"memory_total_avg?\",
+  max(memory_total_max) as \"memory_total_max?\",
+  (sum(memory_processes_sum)::numeric / nullif(sum(memory_processes_n), 0))::float8 as \"memory_processes_avg?\",
+  max(memory_processes_max) as \"memory_processes_max?\",
+  (sum(memory_binary_sum)::numeric / nullif(sum(memory_binary_n), 0))::float8 as \"memory_binary_avg?\",
+  max(memory_binary_max) as \"memory_binary_max?\",
+  (sum(memory_ets_sum)::numeric / nullif(sum(memory_ets_n), 0))::float8 as \"memory_ets_avg?\",
+  max(memory_ets_max) as \"memory_ets_max?\",
+  (sum(process_count_sum)::numeric / nullif(sum(process_count_n), 0))::float8 as \"process_count_avg?\",
+  max(process_count_max) as \"process_count_max?\",
+  (sum(run_queue_sum)::numeric / nullif(sum(run_queue_n), 0))::float8 as \"run_queue_avg?\",
+  max(run_queue_max) as \"run_queue_max?\",
+  (sum(port_count_sum)::numeric / nullif(sum(port_count_n), 0))::float8 as \"port_count_avg?\",
+  max(port_count_max) as \"port_count_max?\",
+  (sum(reductions_delta_sum)::numeric / nullif(sum(reductions_delta_n), 0))::float8 as \"reductions_delta_avg?\",
+  max(reductions_delta_max) as \"reductions_delta_max?\",
+  (sum(max_message_queue_len_sum)::numeric / nullif(sum(max_message_queue_len_n), 0))::float8 as \"max_message_queue_len_avg?\",
+  max(max_message_queue_len_max) as \"max_message_queue_len_max?\",
+  (sum(scan_us_sum)::numeric / nullif(sum(scan_us_n), 0))::float8 as \"scan_us_avg?\",
+  max(scan_us_max) as \"scan_us_max?\",
+  (sum(interval_ms_effective_sum)::numeric / nullif(sum(interval_ms_effective_n), 0))::float8 as \"interval_ms_effective_avg?\",
+  max(interval_ms_effective_max) as \"interval_ms_effective_max?\",
+  (sum(dropped_total_sum)::numeric / nullif(sum(dropped_total_n), 0))::float8 as \"dropped_total_avg?\",
+  max(dropped_total_max) as \"dropped_total_max?\",
+  (sum(skipped_ticks_total_sum)::numeric / nullif(sum(skipped_ticks_total_n), 0))::float8 as \"skipped_ticks_total_avg?\",
+  max(skipped_ticks_total_max) as \"skipped_ticks_total_max?\"
+from parts
+group by 1
+order by 1;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(r_vm_id))
+  |> pog.parameter(pog.int(arg_2))
+  |> pog.parameter(pog.int(arg_3))
+  |> pog.parameter(pog.int(arg_4))
+  |> pog.parameter(pog.int(arg_5))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `observe_snapshots_after` query
+/// defined in `./src/control_plane/persistence/sql/observe_snapshots_after.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ObserveSnapshotsAfterRow {
+  ObserveSnapshotsAfterRow(boot_ms: Int, seq: Int, body: String)
+}
+
+/// One VM's snapshots after the cursor `(boot_ms, seq)`, oldest first, at most
+/// `$4`. A cursor from an earlier boot sorts before the rest of this boot, so
+/// it comes back as "everything after it", as it should.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_snapshots_after(
+  db: pog.Connection,
+  vm_id: String,
+  arg_2: Int,
+  arg_3: Int,
+  arg_4: Int,
+) -> Result(pog.Returned(ObserveSnapshotsAfterRow), pog.QueryError) {
+  let decoder = {
+    use boot_ms <- decode.field(0, decode.int)
+    use seq <- decode.field(1, decode.int)
+    use body <- decode.field(2, decode.string)
+    decode.success(ObserveSnapshotsAfterRow(boot_ms:, seq:, body:))
+  }
+
+  "-- One VM's snapshots after the cursor `(boot_ms, seq)`, oldest first, at most
+-- `$4`. A cursor from an earlier boot sorts before the rest of this boot, so
+-- it comes back as \"everything after it\", as it should.
+select boot_ms, seq, body::text as body
+from observe_snapshots
+where vm_id = $1
+  and (boot_ms, seq) > ($2, $3)
+order by boot_ms, seq
+limit $4;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(vm_id))
+  |> pog.parameter(pog.int(arg_2))
+  |> pog.parameter(pog.int(arg_3))
+  |> pog.parameter(pog.int(arg_4))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// A row you get from running the `observe_snapshots_newest` query
+/// defined in `./src/control_plane/persistence/sql/observe_snapshots_newest.sql`.
+///
+/// > 🐿️ This type definition was generated automatically using v4.7.0 of the
+/// > [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub type ObserveSnapshotsNewestRow {
+  ObserveSnapshotsNewestRow(boot_ms: Int, seq: Int, body: String)
+}
+
+/// The newest `$2` snapshots of one VM, newest first, with their bodies as JSON
+/// text (passed on to the reader untouched).
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_snapshots_newest(
+  db: pog.Connection,
+  vm_id: String,
+  arg_2: Int,
+) -> Result(pog.Returned(ObserveSnapshotsNewestRow), pog.QueryError) {
+  let decoder = {
+    use boot_ms <- decode.field(0, decode.int)
+    use seq <- decode.field(1, decode.int)
+    use body <- decode.field(2, decode.string)
+    decode.success(ObserveSnapshotsNewestRow(boot_ms:, seq:, body:))
+  }
+
+  "-- The newest `$2` snapshots of one VM, newest first, with their bodies as JSON
+-- text (passed on to the reader untouched).
+select boot_ms, seq, body::text as body
+from observe_snapshots
+where vm_id = $1
+order by boot_ms desc, seq desc
+limit $2;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(vm_id))
+  |> pog.parameter(pog.int(arg_2))
+  |> pog.returning(decoder)
+  |> pog.execute(db)
+}
+
+/// Stores what the collector took from the nodes: one JSON array, one element
+/// per snapshot, with its scalars and its whole body (see observe/store.gleam
+/// for the shape). All three tables in one statement, so a snapshot is either
+/// in all of them or in none.
+///
+/// A snapshot already stored (same vm, boot and seq) is left as it is: after a
+/// control-plane restart the collector fetches some of them again, and that
+/// must add nothing. The rollups are added to from the samples this statement
+/// actually inserted (`returning` leaves out the conflicts), so a snapshot
+/// written twice is counted once there too.
+///
+/// > 🐿️ This function was generated automatically using v4.7.0 of
+/// > the [squirrel package](https://github.com/giacomocavalieri/squirrel).
+///
+pub fn observe_store(
+  db: pog.Connection,
+  arg_1: Json,
+) -> Result(pog.Returned(Nil), pog.QueryError) {
+  let decoder = decode.map(decode.dynamic, fn(_) { Nil })
+
+  "-- Stores what the collector took from the nodes: one JSON array, one element
+-- per snapshot, with its scalars and its whole body (see observe/store.gleam
+-- for the shape). All three tables in one statement, so a snapshot is either
+-- in all of them or in none.
+--
+-- A snapshot already stored (same vm, boot and seq) is left as it is: after a
+-- control-plane restart the collector fetches some of them again, and that
+-- must add nothing. The rollups are added to from the samples this statement
+-- actually inserted (`returning` leaves out the conflicts), so a snapshot
+-- written twice is counted once there too.
+with input as (
+  select *
+  from jsonb_to_recordset($1::jsonb) as r(
+    vm_id text,
+    boot_ms bigint,
+    seq bigint,
+    taken_at_ms bigint,
+    memory_total bigint,
+    memory_processes bigint,
+    memory_binary bigint,
+    memory_ets bigint,
+    process_count integer,
+    run_queue integer,
+    port_count integer,
+    reductions_delta bigint,
+    max_message_queue_len integer,
+    scan_us integer,
+    interval_ms_effective integer,
+    dropped_total bigint,
+    skipped_ticks_total bigint,
+    body jsonb
+  )
+),
+samples as (
+  insert into observe_samples (
+    vm_id, boot_ms, seq, taken_at,
+    memory_total, memory_processes, memory_binary, memory_ets,
+    process_count, run_queue, port_count, reductions_delta,
+    max_message_queue_len, scan_us, interval_ms_effective,
+    dropped_total, skipped_ticks_total
+  )
+  select
+    vm_id, boot_ms, seq, timestamp 'epoch' + taken_at_ms * interval '1 millisecond',
+    memory_total, memory_processes, memory_binary, memory_ets,
+    process_count, run_queue, port_count, reductions_delta,
+    max_message_queue_len, scan_us, interval_ms_effective,
+    dropped_total, skipped_ticks_total
+  from input
+  on conflict do nothing
+  returning *
+),
+rollups as (
+  insert into observe_rollups (
+    vm_id, period_ms, bucket, samples,
+    memory_total_sum, memory_total_n, memory_total_max,
+    memory_processes_sum, memory_processes_n, memory_processes_max,
+    memory_binary_sum, memory_binary_n, memory_binary_max,
+    memory_ets_sum, memory_ets_n, memory_ets_max,
+    process_count_sum, process_count_n, process_count_max,
+    run_queue_sum, run_queue_n, run_queue_max,
+    port_count_sum, port_count_n, port_count_max,
+    reductions_delta_sum, reductions_delta_n, reductions_delta_max,
+    max_message_queue_len_sum, max_message_queue_len_n, max_message_queue_len_max,
+    scan_us_sum, scan_us_n, scan_us_max,
+    interval_ms_effective_sum, interval_ms_effective_n, interval_ms_effective_max,
+    dropped_total_sum, dropped_total_n, dropped_total_max,
+    skipped_ticks_total_sum, skipped_ticks_total_n, skipped_ticks_total_max
+  )
+  select
+    s.vm_id,
+    p.period_ms,
+    date_bin(p.period_ms * interval '1 millisecond', s.taken_at, timestamp 'epoch'),
+    count(*),
+    coalesce(sum(s.memory_total), 0), count(s.memory_total), max(s.memory_total),
+    coalesce(sum(s.memory_processes), 0), count(s.memory_processes), max(s.memory_processes),
+    coalesce(sum(s.memory_binary), 0), count(s.memory_binary), max(s.memory_binary),
+    coalesce(sum(s.memory_ets), 0), count(s.memory_ets), max(s.memory_ets),
+    coalesce(sum(s.process_count), 0), count(s.process_count), max(s.process_count),
+    coalesce(sum(s.run_queue), 0), count(s.run_queue), max(s.run_queue),
+    coalesce(sum(s.port_count), 0), count(s.port_count), max(s.port_count),
+    coalesce(sum(s.reductions_delta), 0), count(s.reductions_delta), max(s.reductions_delta),
+    coalesce(sum(s.max_message_queue_len), 0), count(s.max_message_queue_len), max(s.max_message_queue_len),
+    coalesce(sum(s.scan_us), 0), count(s.scan_us), max(s.scan_us),
+    coalesce(sum(s.interval_ms_effective), 0), count(s.interval_ms_effective), max(s.interval_ms_effective),
+    coalesce(sum(s.dropped_total), 0), count(s.dropped_total), max(s.dropped_total),
+    coalesce(sum(s.skipped_ticks_total), 0), count(s.skipped_ticks_total), max(s.skipped_ticks_total)
+  from samples as s
+  cross join (values (60000::bigint), (600000::bigint), (3600000::bigint)) as p(period_ms)
+  group by 1, 2, 3
+  on conflict (vm_id, period_ms, bucket) do update set
+    samples = observe_rollups.samples + excluded.samples,
+    memory_total_sum = observe_rollups.memory_total_sum + excluded.memory_total_sum,
+    memory_total_n = observe_rollups.memory_total_n + excluded.memory_total_n,
+    memory_total_max = greatest(observe_rollups.memory_total_max, excluded.memory_total_max),
+    memory_processes_sum = observe_rollups.memory_processes_sum + excluded.memory_processes_sum,
+    memory_processes_n = observe_rollups.memory_processes_n + excluded.memory_processes_n,
+    memory_processes_max = greatest(observe_rollups.memory_processes_max, excluded.memory_processes_max),
+    memory_binary_sum = observe_rollups.memory_binary_sum + excluded.memory_binary_sum,
+    memory_binary_n = observe_rollups.memory_binary_n + excluded.memory_binary_n,
+    memory_binary_max = greatest(observe_rollups.memory_binary_max, excluded.memory_binary_max),
+    memory_ets_sum = observe_rollups.memory_ets_sum + excluded.memory_ets_sum,
+    memory_ets_n = observe_rollups.memory_ets_n + excluded.memory_ets_n,
+    memory_ets_max = greatest(observe_rollups.memory_ets_max, excluded.memory_ets_max),
+    process_count_sum = observe_rollups.process_count_sum + excluded.process_count_sum,
+    process_count_n = observe_rollups.process_count_n + excluded.process_count_n,
+    process_count_max = greatest(observe_rollups.process_count_max, excluded.process_count_max),
+    run_queue_sum = observe_rollups.run_queue_sum + excluded.run_queue_sum,
+    run_queue_n = observe_rollups.run_queue_n + excluded.run_queue_n,
+    run_queue_max = greatest(observe_rollups.run_queue_max, excluded.run_queue_max),
+    port_count_sum = observe_rollups.port_count_sum + excluded.port_count_sum,
+    port_count_n = observe_rollups.port_count_n + excluded.port_count_n,
+    port_count_max = greatest(observe_rollups.port_count_max, excluded.port_count_max),
+    reductions_delta_sum = observe_rollups.reductions_delta_sum + excluded.reductions_delta_sum,
+    reductions_delta_n = observe_rollups.reductions_delta_n + excluded.reductions_delta_n,
+    reductions_delta_max = greatest(observe_rollups.reductions_delta_max, excluded.reductions_delta_max),
+    max_message_queue_len_sum = observe_rollups.max_message_queue_len_sum + excluded.max_message_queue_len_sum,
+    max_message_queue_len_n = observe_rollups.max_message_queue_len_n + excluded.max_message_queue_len_n,
+    max_message_queue_len_max = greatest(observe_rollups.max_message_queue_len_max, excluded.max_message_queue_len_max),
+    scan_us_sum = observe_rollups.scan_us_sum + excluded.scan_us_sum,
+    scan_us_n = observe_rollups.scan_us_n + excluded.scan_us_n,
+    scan_us_max = greatest(observe_rollups.scan_us_max, excluded.scan_us_max),
+    interval_ms_effective_sum = observe_rollups.interval_ms_effective_sum + excluded.interval_ms_effective_sum,
+    interval_ms_effective_n = observe_rollups.interval_ms_effective_n + excluded.interval_ms_effective_n,
+    interval_ms_effective_max = greatest(observe_rollups.interval_ms_effective_max, excluded.interval_ms_effective_max),
+    dropped_total_sum = observe_rollups.dropped_total_sum + excluded.dropped_total_sum,
+    dropped_total_n = observe_rollups.dropped_total_n + excluded.dropped_total_n,
+    dropped_total_max = greatest(observe_rollups.dropped_total_max, excluded.dropped_total_max),
+    skipped_ticks_total_sum = observe_rollups.skipped_ticks_total_sum + excluded.skipped_ticks_total_sum,
+    skipped_ticks_total_n = observe_rollups.skipped_ticks_total_n + excluded.skipped_ticks_total_n,
+    skipped_ticks_total_max = greatest(observe_rollups.skipped_ticks_total_max, excluded.skipped_ticks_total_max)
+)
+insert into observe_snapshots (vm_id, boot_ms, seq, taken_at, body)
+select vm_id, boot_ms, seq, timestamp 'epoch' + taken_at_ms * interval '1 millisecond', body
+from input
+on conflict do nothing;
+"
+  |> pog.query
+  |> pog.parameter(pog.text(json.to_string(arg_1)))
   |> pog.returning(decoder)
   |> pog.execute(db)
 }

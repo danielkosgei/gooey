@@ -21,7 +21,7 @@ own to sample. The BEAM nodes are the **tenant releases inside the VMs**. So:
   ┌──────────────────────────┐   tap link  ┌──────────────┐   HTTP     ┌────────────────────┐
   │ gooey_observe_agent      │◄───────────►│  node-agent  │◄──────────►│ observe/collector   │
   │  ticker ─► sampler proc  │  line proto │  observe.rs  │ GET        │  └─ observe/sink     │
-  │            (gooey_observe)│ port 4500  │              │ /vms/:id/  │     (interim store)  │
+  │            (gooey_observe)│ port 4500  │              │ /vms/:id/  │     (Postgres)       │
   │  bounded buffer, seq     │             │              │  observe   │                      │
   └──────────────────────────┘             └──────────────┘            └────────────────────┘
 ```
@@ -242,13 +242,18 @@ this inside a Firecracker guest, where the vCPU is a host thread.
   every 5 s, in a process of its own - a slow node never blocks reading what is
   already held, and polls do not overlap. A poll makes at most 3 requests of 5
   snapshots per VM, so one that fell behind catches up without a request storm.
-* **`observe/sink`** is the **interim** store: per VM, the newest 120 snapshots
-  (ten minutes), for up to 1000 VMs; it forgets VMs that stopped running. It
-  exists until "Observability data storage and query API" replaces it; the
-  schema (§2) is what that task builds on. It gives readers `latest`,
-  `history`, and per-VM bookkeeping: `cursor`, `received`, **`lost`** (snapshots
-  the node's buffer dropped before we read them), **`restarts`**,
-  `node_dropped`, `last_error`.
+* **`observe/collector`** writes what it takes from the nodes to Postgres
+  (`observe/store`: scalars per snapshot in `observe_samples`, the whole body in
+  `observe_snapshots`), and the query API reads from there. The database is the
+  record; see [observe-storage.md](observe-storage.md) for the schema, the query
+  routes and the measured latency.
+* **`observe/sink`** still holds the in-memory side: per VM, the newest 120
+  snapshots (ten minutes), for up to 1000 VMs; it forgets VMs that stopped
+  running. It gives the collector's bookkeeping: `cursor`, `received`,
+  **`lost`** (snapshots the node's buffer dropped before we read them),
+  **`restarts`**, `node_dropped`, `last_error`. Snapshots it has not yet handed
+  to the database wait there, bounded, so a failed write is retried with the
+  next poll.
 * Starting late is not a "loss": a VM first read when it already holds snapshot 40
   does not report 39 lost.
 
@@ -336,7 +341,8 @@ secrets in a snapshot, sampler death, churn.
   with its own duration would be a new request on the same protocol.
 * **Supervisor restart event capture** (a separate task) will want diffs between
   snapshots; the tree is structured for it, but no diffing is built.
-* **Storage and query API**, the live tree view and the inspector - downstream
-  tasks. The interim sink is in memory and is lost on a control-plane restart.
+* **Live tree view and the inspector** - downstream tasks. Storage and the query
+  API are built ([observe-storage.md](observe-storage.md)); the query API has no
+  authentication yet.
 * **No HTTP route on the control plane** exposes the collector yet (`api.gleam`
   is still a placeholder); readers use `collector.latest/history/info`.

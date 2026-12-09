@@ -29,6 +29,10 @@ tom = "2.1.0"
 simplifile = "2.7.0"
 filepath = "1.1.2"
 gleam_crypto = "1.6.0"
+# The observability query API's HTTP listener
+# (src/control_plane/observe/control_plane_observe_http.erl). The same
+# pinned version as edge-proxy.
+cowboy = "2.13.0"
 gleam_json = ">= 3.1.0 and < 4.0.0"
 gleam_httpc = ">= 5.0.0 and < 6.0.0"
 gleam_http = ">= 4.4.0 and < 5.0.0"

@@ -143,3 +143,20 @@ pub fn snapshots_within_a_batch_may_arrive_in_any_order_test() {
   let assert Ok(info) = sink.info(s, "vm-1")
   assert info.lost == 0
 }
+
+pub fn ingest_new_reports_what_the_batch_added_and_nothing_it_repeats_test() {
+  let #(s, added) = sink.ingest_new(new(), batch("vm-1", boot, 1, 3, 0, 5))
+  assert list.map(added, fn(x) { x.seq }) == [1, 2, 3]
+  // The same batch again adds nothing to the series, so nothing to store.
+  let #(_, again) = sink.ingest_new(s, batch("vm-1", boot, 1, 3, 0, 5))
+  assert again == []
+}
+
+pub fn ingest_new_reports_a_restarted_nodes_snapshots_as_added_test() {
+  let s = sink.ingest(new(), batch("vm-1", boot, 1, 3, 0, 5))
+  // A new boot begins its seq again at 1: those are new, whatever the seq.
+  let boot2 = boot + 3_600_000
+  let #(_, added) = sink.ingest_new(s, batch("vm-1", boot2, 1, 2, 0, 5))
+  assert list.map(added, fn(x) { #(x.boot_ms, x.seq) })
+    == [#(boot2, 1), #(boot2, 2)]
+}
