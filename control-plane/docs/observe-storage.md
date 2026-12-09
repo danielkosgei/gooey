@@ -208,34 +208,38 @@ with machine load, and it is what the covering index and the rollups are for:
 | fleet (newest sample per VM, 15 min) | samples | 38 | < 1 ms |
 
 **End to end** (ms; Windows 11, 16 cores, OTP 29, Postgres 17 in Docker
-Desktop's VM, API and client on the same host). This run was taken with the
-host at about 77% CPU from unrelated work (an Android emulator, other
-sessions), which the database VM competes with, so its tails are mostly that
-contention: `latest`, a 3-page lookup, measured 3-4 ms at p50 with ten clients
-in quieter runs and 240 ms here.
+Desktop's VM, API and client on the same host, the host otherwise at about
+25% CPU):
 
 | endpoint | conc | p50 | p95 | p99 | max |
 |---|---|---|---|---|---|
-| fleet | 1 | 9.3 | 13.5 | 95.6 | 197.5 |
-| fleet | 10 | 16.6 | 23.9 | 26.6 | 92.1 |
-| series 1 h | 1 | 16.2 | 25.8 | 294.8 | 300.3 |
-| series 1 h | 10 | 33.4 | 45.1 | 53.1 | 59.3 |
-| series 24 h | 1 | 22.8 | 343.0 | 585.1 | 1131.2 |
-| series 24 h | 10 | 62.1 | 108.3 | 126.3 | 130.0 |
-| series 7 d | 1 | 28.9 | 183.2 | 363.1 | 785.2 |
-| series 7 d | 10 | 61.4 | 402.6 | 609.2 | 623.0 |
-| latest | 1 | 3.9 | 8.2 | 59.2 | 270.5 |
-| latest | 10 | 240.4 | 657.6 | 912.2 | 959.6 |
-| snapshots, 50 bodies | 1 | 20.7 | 43.4 | 250.2 | 555.9 |
-| snapshots, 50 bodies | 10 | 56.7 | 157.8 | 270.0 | 276.1 |
-| SSE, first event | 1 | 13.5 | 17.8 | 21.4 | 28.8 |
-| SSE, first event | 10 | 60.1 | 306.0 | 333.2 | 448.6 |
+| fleet | 1 | 18.0 | 19.9 | 22.8 | 27.6 |
+| fleet | 10 | 30.4 | 39.9 | 41.7 | 44.4 |
+| series 1 h | 1 | 13.2 | 15.4 | 20.4 | 24.5 |
+| series 1 h | 10 | 28.0 | 35.0 | 39.0 | 41.2 |
+| series 24 h | 1 | 14.8 | 17.2 | 20.6 | 21.3 |
+| series 24 h | 10 | 29.2 | 37.7 | 39.5 | 40.0 |
+| series 7 d | 1 | 13.7 | 17.9 | 20.6 | 24.2 |
+| series 7 d | 10 | 26.5 | 36.1 | 38.9 | 40.1 |
+| latest | 1 | 1.8 | 2.4 | 3.0 | 9.8 |
+| latest | 10 | 2.9 | 4.9 | 12.3 | 12.3 |
+| snapshots, 50 bodies | 1 | 10.9 | 12.8 | 13.5 | 17.2 |
+| snapshots, 50 bodies | 10 | 37.5 | 50.5 | 56.6 | 61.7 |
+| SSE, first event | 1 | 10.9 | 14.3 | 19.0 | 28.5 |
+| SSE, first event | 10 | 43.3 | 58.7 | 62.9 | 67.5 |
 
-No request failed (0 non-200 of 2 800). Every route's p50 is under 200 ms in
-every run; on this loaded host the p95/p99 of several are not, so **the
-under-200 ms target is shown for the queries' own cost but not yet end to end
-under load**. To settle it, rerun `scripts/bench_observe_query.sh` on a quiet
-host (or on the target hardware) and replace this table.
+No request failed (0 non-200 of 2 800). **Every route is under 200 ms at p99,
+and every single request was**: the slowest of the 2 800 took 68 ms (the
+first SSE event with ten clients). With ten clients at once the times are
+mostly queueing for the pool and the cores, not the queries, whose cost is the
+table above.
+
+Load on the host matters more than the database here. An earlier run with the
+host at about 77% CPU from unrelated work (an Android emulator) had the same
+p50s within a few ms but tails of 300-1 100 ms at p99, on queries whose
+database cost had not changed; `latest`, a 3-page lookup, measured 240 ms at
+p50 with ten clients. A control plane sharing its cores with busy neighbours
+should expect that.
 
 History, for anyone retuning: the first version read series from the samples
 heap only; seeded VM by VM (each VM's rows packed together) its 7-day series
