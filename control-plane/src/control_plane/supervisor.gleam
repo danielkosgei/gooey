@@ -11,6 +11,7 @@ import control_plane/deploy
 import control_plane/deploy/node_agent_client
 import control_plane/edge
 import control_plane/observe/collector as observe_collector
+import control_plane/observe/http as observe_http
 import control_plane/persistence/db
 import control_plane/scheduling
 import gleam/erlang/process
@@ -33,10 +34,14 @@ import pog
 /// with `process.new_name` (see `gooey.main`) and passed in rather than
 /// generated here, since a supervisor can restart this tree and
 /// `process.new_name` must not be called dynamically.
+///
+/// `observe_http` is where the observability query API listens (see
+/// `observe/http`); it is a parameter so tests can take an ephemeral port.
 pub fn start(
   db_pool_name: process.Name(pog.Message),
   clustering_names: clustering.Names,
   cert_scheduler_name: process.Name(cert_scheduler.Message),
+  observe_http: observe_http.Config,
 ) -> actor.StartResult(Supervisor) {
   supervisor.new(supervisor.OneForOne)
   |> supervisor.add(db.supervised(db_pool_name))
@@ -48,6 +53,10 @@ pub fn start(
       fn(mesh_ip) { node_agent_client.client(mesh_ip, deploy.node_agent_port) },
     ),
   )
+  |> supervisor.add(observe_http.supervised(
+    pog.named_connection(db_pool_name),
+    observe_http,
+  ))
   |> supervisor.add(scheduling.supervised())
   |> supervisor.add(build.supervised())
   |> supervisor.add(api.supervised())

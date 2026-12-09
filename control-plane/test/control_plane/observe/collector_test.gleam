@@ -4,7 +4,7 @@
 import control_plane/deploy/node_agent_client
 import control_plane/observe/collector.{type Target, Target}
 import control_plane/observe/fixtures
-import control_plane/observe/snapshot.{type Batch}
+import control_plane/observe/snapshot.{type Batch, type Snapshot}
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/list
@@ -99,6 +99,9 @@ fn deps(vm_ids: List(String)) -> collector.Deps {
     max_vms: 10,
     batch_size: 5,
     max_rounds: 3,
+    persist: fn(_) { Ok(Nil) },
+    prune: fn() { Nil },
+    prune_interval_ms: 3_600_000,
   )
 }
 
@@ -284,4 +287,104 @@ fn wait_until(check: fn() -> Bool, budget_ms: Int) -> Bool {
         }
       }
   }
+}
+
+// The store: what a poll takes is written, and a failed write is kept.
+
+@external(erlang, "gleam_stdlib", "identity")
+fn as_items(value: Dynamic) -> List(#(String, Snapshot))
+
+@external(erlang, "gleam_stdlib", "identity")
+fn as_bool(value: Dynamic) -> Bool
+
+@external(erlang, "gleam_stdlib", "identity")
+fn as_count(value: Dynamic) -> Int
+
+/// Everything the fake store has been given, in order.
+fn persisted() -> List(#(String, Snapshot)) {
+  case get("persisted") {
+    Ok(value) -> as_items(value)
+    Error(Nil) -> []
+  }
+}
+
+fn record_persisted(items: List(#(String, Snapshot))) -> Result(Nil, String) {
+  put("persisted", list.append(persisted(), items))
+  Ok(Nil)
+}
+
+/// A store that refuses every write while "store_down" is set.
+fn flaky_store(items: List(#(String, Snapshot))) -> Result(Nil, String) {
+  case get("store_down") {
+    Ok(value) ->
+      case as_bool(value) {
+        True -> Error("store down")
+        False -> record_persisted(items)
+      }
+    Error(Nil) -> record_persisted(items)
+  }
+}
+
+fn count_prune() -> Nil {
+  let so_far = case get("pruned") {
+    Ok(value) -> as_count(value)
+    Error(Nil) -> 0
+  }
+  put("pruned", so_far + 1)
+}
+
+fn persisted_seqs(vm_id: String) -> List(Int) {
+  persisted()
+  |> list.filter(fn(item) { item.0 == vm_id })
+  |> list.map(fn(item) { item.1.seq })
+}
+
+pub fn a_poll_writes_what_it_accepted_test() {
+  use c <- with_collector(
+    collector.Deps(..deps(["vm-1"]), persist: record_persisted),
+  )
+  set_node("vm-1", healthy(1, 3))
+  collector.poll_now(c)
+  assert persisted_seqs("vm-1") == [1, 2, 3]
+}
+
+pub fn a_caught_up_poll_writes_nothing_more_test() {
+  use c <- with_collector(
+    collector.Deps(..deps(["vm-1"]), persist: record_persisted),
+  )
+  set_node("vm-1", healthy(1, 3))
+  collector.poll_now(c)
+  collector.poll_now(c)
+  // The second poll's fetch returns nothing new, so the store sees nothing
+  // more: no snapshot is written twice.
+  assert persisted_seqs("vm-1") == [1, 2, 3]
+}
+
+pub fn a_failed_write_is_kept_and_written_with_the_next_poll_test() {
+  use c <- with_collector(
+    collector.Deps(..deps(["vm-1"]), persist: flaky_store),
+  )
+  set_node("vm-1", healthy(1, 2))
+  put("store_down", True)
+  collector.poll_now(c)
+  assert persisted_seqs("vm-1") == []
+  // The store is back. Nothing new comes from the node, but the held ones
+  // are written.
+  put("store_down", False)
+  collector.poll_now(c)
+  assert persisted_seqs("vm-1") == [1, 2]
+}
+
+pub fn retention_runs_on_its_own_timer_test() {
+  use c <- with_collector(
+    collector.Deps(..deps([]), prune: count_prune, prune_interval_ms: 20),
+  )
+  process.sleep(120)
+  // A call to the actor after the sleep makes sure the timer has fired.
+  let _ = collector.vm_ids(c)
+  let pruned = case get("pruned") {
+    Ok(value) -> as_count(value)
+    Error(Nil) -> 0
+  }
+  assert pruned >= 1
 }

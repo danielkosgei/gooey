@@ -1,7 +1,10 @@
-//// The interim home for the snapshots the control plane collects: a bounded
-//// in-memory store, per VM, until "Observability data storage and query API"
-//// exists and replaces it. Pure data structure - the collector actor
-//// (`observe/collector`) owns one and feeds it; no I/O here.
+//// The collector's in-memory state, per VM: the cursor to fetch from, the
+//// gap and restart bookkeeping, and the last few snapshots. It is no longer
+//// the record of what was collected - that is the database (`observe/store`,
+//// which the collector also writes to) - so this is only what the collector
+//// needs to fetch correctly and what its own `latest`/`history` answer.
+//// Pure data structure - the collector actor (`observe/collector`) owns one
+//// and feeds it; no I/O here.
 ////
 //// What it does beyond remembering:
 ////
@@ -82,16 +85,23 @@ pub fn cursor(sink: Sink, vm_id: String) -> Int {
 /// ignored (a repeated fetch adds nothing); a batch for a VM past `max_vms`
 /// is dropped.
 pub fn ingest(sink: Sink, batch: Batch) -> Sink {
+  let #(sink, _added) = ingest_new(sink, batch)
+  sink
+}
+
+/// As `ingest`, and also returns the snapshots this batch added to the series,
+/// oldest first: the ones the store should keep. Nothing a repeated fetch
+/// brings back is among them.
+pub fn ingest_new(sink: Sink, batch: Batch) -> #(Sink, List(Snapshot)) {
   case dict.get(sink.vms, batch.vm_id) {
     Error(Nil) ->
       case dict.size(sink.vms) >= sink.max_vms {
-        True -> sink
-        False ->
-          put(
-            sink,
-            batch.vm_id,
-            absorb(fresh_series(batch.boot_ms), batch, sink.per_vm_capacity),
-          )
+        True -> #(sink, [])
+        False -> {
+          let #(series, added) =
+            absorb(fresh_series(batch.boot_ms), batch, sink.per_vm_capacity)
+          #(put(sink, batch.vm_id, series), added)
+        }
       }
     Ok(series) -> {
       let series = case series.boot_ms == batch.boot_ms {
@@ -104,7 +114,8 @@ pub fn ingest(sink: Sink, batch: Batch) -> Sink {
             restarts: series.restarts + 1,
           )
       }
-      put(sink, batch.vm_id, absorb(series, batch, sink.per_vm_capacity))
+      let #(series, added) = absorb(series, batch, sink.per_vm_capacity)
+      #(put(sink, batch.vm_id, series), added)
     }
   }
 }
@@ -184,13 +195,19 @@ fn put(sink: Sink, vm_id: String, series: Series) -> Sink {
 
 /// Folds a batch's snapshots into a series whose cursor is current for the
 /// batch's boot. Oldest first, so a gap is seen against the right cursor.
-fn absorb(series: Series, batch: Batch, capacity: Int) -> Series {
+/// Also returns the snapshots that were added, oldest first.
+fn absorb(
+  series: Series,
+  batch: Batch,
+  capacity: Int,
+) -> #(Series, List(Snapshot)) {
   let ordered =
     list.sort(batch.snapshots, fn(a, b) { int.compare(a.seq, b.seq) })
-  let series =
-    list.fold(ordered, series, fn(series, snap) {
+  let #(series, added) =
+    list.fold(ordered, #(series, []), fn(acc, snap) {
+      let #(series, added) = acc
       case snap.seq > series.cursor {
-        False -> series
+        False -> acc
         True -> {
           // A jump past cursor + 1 is a gap - unless we had no cursor yet,
           // in which case those are samples from before we started reading.
@@ -198,21 +215,26 @@ fn absorb(series: Series, batch: Batch, capacity: Int) -> Series {
             0 -> 0
             cursor -> snap.seq - cursor - 1
           }
-          Series(
-            ..series,
-            cursor: snap.seq,
-            lost: series.lost + missed,
-            received: series.received + 1,
-            snapshots: [snap, ..series.snapshots],
+          #(
+            Series(
+              ..series,
+              cursor: snap.seq,
+              lost: series.lost + missed,
+              received: series.received + 1,
+              snapshots: [snap, ..series.snapshots],
+            ),
+            [snap, ..added],
           )
         }
       }
     })
-  Series(
-    ..series,
-    snapshots: list.take(series.snapshots, capacity),
-    node_dropped: batch.dropped,
-    node_skipped: batch.skipped,
-    last_error: None,
-  )
+  let series =
+    Series(
+      ..series,
+      snapshots: list.take(series.snapshots, capacity),
+      node_dropped: batch.dropped,
+      node_skipped: batch.skipped,
+      last_error: None,
+    )
+  #(series, list.reverse(added))
 }

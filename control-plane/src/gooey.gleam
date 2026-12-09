@@ -1,4 +1,5 @@
 import control_plane/clustering
+import control_plane/observe/http as observe_http
 import control_plane/supervisor
 import gleam/erlang/process
 
@@ -14,6 +15,11 @@ pub fn main() -> Nil {
     )
   let cert_scheduler_name = process.new_name("control_plane_cert_scheduler")
   let assert Ok(_started) =
-    supervisor.start(db_pool_name, clustering_names, cert_scheduler_name)
+    supervisor.start(
+      db_pool_name,
+      clustering_names,
+      cert_scheduler_name,
+      observe_http.config_from_env(),
+    )
   process.sleep_forever()
 }

@@ -1,6 +1,7 @@
 //// Pulls runtime-health snapshots from every running instance's node and
-//// keeps them in an interim in-memory store (`observe/sink`) until the
-//// observability storage and query API exists.
+//// keeps them: in the database, the durable record (`observe/store`), and in
+//// memory, the cursor each VM is fetched from and the last few snapshots
+//// (`observe/sink`).
 ////
 //// Why a pull, on a timer: the guest observe agent samples on its own clock
 //// into a small bounded buffer (docs/node-observability.md), and the control
@@ -10,6 +11,11 @@
 //// node nothing but a full buffer, and the gap that causes is counted
 //// (`sink.Info.lost`), not hidden.
 ////
+//// Storage: what a poll accepts is written once the poll has finished, in one
+//// statement. A write that fails is kept and tried again with the next one,
+//// up to `max_unstored` snapshots; past that the oldest are given up, and
+//// the log says so. Retention (`store.prune`) runs on a timer of its own.
+////
 //// The fetching happens in a process of its own, so a node that is slow to
 //// answer never delays a query of the data already held; polls do not
 //// overlap (a tick during a poll is skipped).
@@ -17,9 +23,12 @@
 import control_plane/deploy/node_agent_client.{type Client, type ClientError}
 import control_plane/observe/sink.{type Sink}
 import control_plane/observe/snapshot.{type Batch, type Snapshot}
+import control_plane/observe/store
 import control_plane/persistence/ids
 import control_plane/persistence/instances
 import gleam/erlang/process.{type Subject}
+import gleam/int
+import gleam/io
 import gleam/list
 import gleam/otp/actor
 import gleam/otp/supervision
@@ -38,6 +47,7 @@ pub type Message {
   /// One target's answer, from the polling process.
   Fetched(vm_id: String, result: Result(Batch, String))
   PollFinished
+  Prune
   Latest(vm_id: String, reply_to: Subject(Result(Snapshot, Nil)))
   History(vm_id: String, reply_to: Subject(List(Snapshot)))
   Info(vm_id: String, reply_to: Subject(Result(sink.Info, Nil)))
@@ -51,32 +61,57 @@ pub type Deps {
     /// One request: snapshots after `since`, given the boot last seen.
     fetch: fn(Target, Int, Int, Int) -> Result(Batch, ClientError),
     interval_ms: Int,
-    /// Snapshots kept per VM, and VMs kept.
+    /// Snapshots kept per VM in memory, and VMs kept.
     per_vm_capacity: Int,
     max_vms: Int,
     /// Snapshots asked for per request, and requests per VM per poll.
     batch_size: Int,
     max_rounds: Int,
+    /// Writes snapshots to the store, each with its VM's id. An error leaves
+    /// them to be written again with the next poll.
+    persist: fn(List(#(String, Snapshot))) -> Result(Nil, String),
+    /// Deletes what is past retention, every `prune_interval_ms`.
+    prune: fn() -> Nil,
+    prune_interval_ms: Int,
   )
 }
 
 type State {
-  State(self: Subject(Message), deps: Deps, sink: Sink, polling: Bool)
+  State(
+    self: Subject(Message),
+    deps: Deps,
+    sink: Sink,
+    polling: Bool,
+    /// Accepted since the last write, newest first.
+    to_store: List(#(String, Snapshot)),
+    /// Not yet written because an earlier write failed, oldest first.
+    unstored: List(#(String, Snapshot)),
+  )
 }
 
-/// Ten minutes of history per VM at the guest's default 5 s interval, for up
-/// to 1000 VMs. A snapshot is some tens of KB decoded, so this is on the
-/// order of a gigabyte at the extreme; the real store replaces it.
+/// Ten minutes of history per VM in memory at the guest's default 5 s
+/// interval, for up to 1000 VMs. The store keeps the full history; this is
+/// the collector's own recent window.
 pub const default_per_vm_capacity = 120
 
 pub const default_max_vms = 1000
 
+/// Snapshots held back while the store is unavailable: about 20 minutes of
+/// samples from 50 VMs at the default interval.
+pub const max_unstored = 20_000
+
+/// How often retention runs: hourly.
+pub const default_prune_interval_ms = 3_600_000
+
 pub fn start(deps: Deps) -> actor.StartResult(Subject(Message)) {
   actor.new_with_initialiser(5000, fn(self) {
     process.send_after(self, deps.interval_ms, Tick)
+    process.send_after(self, deps.prune_interval_ms, Prune)
     let sink =
       sink.new(per_vm_capacity: deps.per_vm_capacity, max_vms: deps.max_vms)
-    actor.initialised(State(self:, deps:, sink:, polling: False))
+    actor.initialised(
+      State(self:, deps:, sink:, polling: False, to_store: [], unstored: []),
+    )
     |> actor.returning(self)
     |> Ok
   })
@@ -84,8 +119,9 @@ pub fn start(deps: Deps) -> actor.StartResult(Subject(Message)) {
   |> actor.start
 }
 
-/// Supervised, sampling every running instance through its node's agent.
-/// `client_for` maps a node's mesh address to the node-agent client.
+/// Supervised, sampling every running instance through its node's agent,
+/// and keeping what it takes in the database. `client_for` maps a node's
+/// mesh address to the node-agent client.
 pub fn supervised(
   db: pog.Connection,
   client_for: fn(String) -> Client,
@@ -99,8 +135,31 @@ pub fn supervised(
       max_vms: default_max_vms,
       batch_size: 5,
       max_rounds: 3,
+      persist: fn(items) {
+        case store.write(db, items) {
+          Ok(Nil) -> Ok(Nil)
+          Error(err) -> Error(string.inspect(err))
+        }
+      },
+      prune: fn() { prune_store(db) },
+      prune_interval_ms: default_prune_interval_ms,
     ))
   })
+}
+
+fn prune_store(db: pog.Connection) -> Nil {
+  let now = store.now_ms()
+  case
+    store.prune(
+      db,
+      now - store.samples_retention_ms,
+      now - store.snapshots_retention_ms,
+    )
+  {
+    Ok(Nil) -> Nil
+    Error(err) ->
+      io.println_error("observe: retention failed: " <> string.inspect(err))
+  }
 }
 
 /// The running instances. A database that cannot be read gives none - the
@@ -170,16 +229,26 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
     PollNow(reply_to) -> {
       let targets = state.deps.targets()
       let sink = sink.retain(state.sink, vm_ids_of(targets))
-      let sink =
-        list.fold(targets, sink, fn(sink, target) {
-          absorb(sink, target.vm_id, poll_target(state.deps, sink, target))
+      let #(sink, to_store) =
+        list.fold(targets, #(sink, state.to_store), fn(acc, target) {
+          let #(sink, to_store) = acc
+          let result = poll_target(state.deps, sink, target)
+          absorb(sink, to_store, target.vm_id, result)
         })
+      let state = flush(State(..state, sink:, to_store:))
       process.send(reply_to, Nil)
-      actor.continue(State(..state, sink:))
+      actor.continue(state)
     }
-    Fetched(vm_id, result) ->
-      actor.continue(State(..state, sink: absorb(state.sink, vm_id, result)))
-    PollFinished -> actor.continue(State(..state, polling: False))
+    Fetched(vm_id, result) -> {
+      let #(sink, to_store) = absorb(state.sink, state.to_store, vm_id, result)
+      actor.continue(State(..state, sink:, to_store:))
+    }
+    PollFinished -> actor.continue(flush(State(..state, polling: False)))
+    Prune -> {
+      process.send_after(state.self, state.deps.prune_interval_ms, Prune)
+      state.deps.prune()
+      actor.continue(state)
+    }
     Latest(vm_id, reply_to) -> {
       process.send(reply_to, sink.latest(state.sink, vm_id))
       actor.continue(state)
@@ -203,10 +272,53 @@ fn vm_ids_of(targets: List(Target)) -> List(String) {
   list.map(targets, fn(target) { target.vm_id })
 }
 
-fn absorb(sink: Sink, vm_id: String, result: Result(Batch, String)) -> Sink {
+/// Takes one target's result into the sink, and queues the snapshots it
+/// added for the store. A failed fetch is recorded against the VM and queues
+/// nothing.
+fn absorb(
+  sink: Sink,
+  to_store: List(#(String, Snapshot)),
+  vm_id: String,
+  result: Result(Batch, String),
+) -> #(Sink, List(#(String, Snapshot))) {
   case result {
-    Ok(batch) -> sink.ingest(sink, batch)
-    Error(reason) -> sink.record_error(sink, vm_id, reason)
+    Ok(batch) -> {
+      let #(sink, added) = sink.ingest_new(sink, batch)
+      let to_store =
+        list.fold(added, to_store, fn(acc, snap) { [#(vm_id, snap), ..acc] })
+      #(sink, to_store)
+    }
+    Error(reason) -> #(sink.record_error(sink, vm_id, reason), to_store)
+  }
+}
+
+/// Writes what has been queued, along with anything an earlier write failed
+/// to take. On failure the snapshots are kept for the next flush, the oldest
+/// given up if there are more than `max_unstored`.
+fn flush(state: State) -> State {
+  let pending = list.append(state.unstored, list.reverse(state.to_store))
+  case pending {
+    [] -> State(..state, to_store: [])
+    _ ->
+      case state.deps.persist(pending) {
+        Ok(Nil) -> State(..state, to_store: [], unstored: [])
+        Error(reason) -> {
+          let overflow = list.length(pending) - max_unstored
+          let kept = case overflow > 0 {
+            True -> list.drop(pending, overflow)
+            False -> pending
+          }
+          io.println_error(
+            "observe: could not store "
+            <> int.to_string(list.length(pending))
+            <> " snapshots, keeping "
+            <> int.to_string(list.length(kept))
+            <> " to try again: "
+            <> reason,
+          )
+          State(..state, to_store: [], unstored: kept)
+        }
+      }
   }
 }
 
