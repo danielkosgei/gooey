@@ -1,0 +1,86 @@
+name: web
+
+on:
+  push:
+    paths:
+      - "web/**"
+      # The end-to-end test runs the control plane's observe watch actor,
+      # listener and guest agent.
+      - "control-plane/src/control_plane/observe/**"
+      - "control-plane/src/control_plane/persistence/**"
+      - "control-plane/priv/guest_agent/**"
+      - "control-plane/priv/migrations/**"
+      - ".github/workflows/web.yml"
+  pull_request:
+    paths:
+      - "web/**"
+      - "control-plane/src/control_plane/observe/**"
+      - "control-plane/src/control_plane/persistence/**"
+      - "control-plane/priv/guest_agent/**"
+      - "control-plane/priv/migrations/**"
+      - ".github/workflows/web.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gooey
+          POSTGRES_PASSWORD: gooey
+          POSTGRES_DB: gooey
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gooey -d gooey"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://gooey:gooey@localhost:5432/gooey
+    steps:
+      - uses: actions/checkout@v7
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          gleam-version: "1.18.1"
+          rebar3-version: "3"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: |
+            web/build
+            control-plane/build
+          key: ${{ runner.os }}-gleam-web-${{ hashFiles('web/manifest.toml', 'control-plane/manifest.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gleam-web-
+
+      - run: gleam format --check src test
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+      # The end-to-end test's control plane: built and migrated.
+      - name: Build and migrate the control plane
+        working-directory: control-plane
+        run: |
+          gleam deps download
+          gleam build
+          gleam run -m cigogne all
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-results
+          path: web/test-results
+          if-no-files-found: ignore
+          retention-days: 7

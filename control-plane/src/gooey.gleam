@@ -19,6 +19,7 @@ pub fn main() -> Nil {
       db_pool_name,
       clustering_names,
       cert_scheduler_name,
+      process.new_name("control_plane_observe_watch"),
       observe_http.config_from_env(),
     )
   process.sleep_forever()

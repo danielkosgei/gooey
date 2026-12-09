@@ -6,19 +6,26 @@
 //// exposed beyond the host unless the operator says so with
 //// `CONTROL_PLANE_OBSERVE_BIND`. Port: `CONTROL_PLANE_OBSERVE_PORT`, 4600 by
 //// default.
+////
+//// The same listener serves the WebSocket a watching UI subscribes to
+//// (`/observe/vms/:vm/live`, fed by `observe/watch`), and the web UI itself
+//// from `CONTROL_PLANE_WEB_ROOT` when that names a directory (the built
+//// `web/dist`): one origin, so the UI needs no cross-origin access.
 
+import control_plane/observe/watch
 import envoy
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/io
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import pog
 
 pub type Config {
-  Config(bind: String, port: Int)
+  Config(bind: String, port: Int, web_root: Option(String))
 }
 
 pub const default_bind = "127.0.0.1"
@@ -34,7 +41,11 @@ pub fn config_from_env() -> Config {
     envoy.get("CONTROL_PLANE_OBSERVE_PORT")
     |> result.try(int.parse)
     |> result.unwrap(default_port)
-  Config(bind:, port:)
+  let web_root = case envoy.get("CONTROL_PLANE_WEB_ROOT") {
+    Ok(value) if value != "" -> Some(value)
+    _ -> None
+  }
+  Config(bind:, port:, web_root:)
 }
 
 /// The listener, kept up by the supervisor. If it cannot bind (the port is
@@ -42,17 +53,19 @@ pub fn config_from_env() -> Config {
 /// than the control plane running without its query API.
 pub fn supervised(
   db: pog.Connection,
+  watch: Subject(watch.Message),
   config: Config,
 ) -> supervision.ChildSpecification(Subject(Nil)) {
-  supervision.worker(fn() { start(db, config) })
+  supervision.worker(fn() { start(db, watch, config) })
 }
 
 pub fn start(
   db: pog.Connection,
+  watch: Subject(watch.Message),
   config: Config,
 ) -> actor.StartResult(Subject(Nil)) {
   actor.new_with_initialiser(5000, fn(self) {
-    case listen(db, config) {
+    case listen(db, watch, config) {
       Ok(#(_owner, port)) -> {
         io.println(
           "observe: query API listening on "
@@ -77,9 +90,10 @@ pub fn start(
 /// Erlang side.
 pub fn listen(
   db: pog.Connection,
+  watch: Subject(watch.Message),
   config: Config,
 ) -> Result(#(Dynamic, Int), String) {
-  start_listener(config.bind, config.port, db)
+  start_listener(config.bind, config.port, db, watch, config.web_root)
   |> result.map_error(fn(reason) {
     "observe: could not listen on "
     <> config.bind
@@ -95,4 +109,6 @@ fn start_listener(
   bind: String,
   port: Int,
   db: pog.Connection,
+  watch: Subject(watch.Message),
+  web_root: Option(String),
 ) -> Result(#(Dynamic, Int), String)

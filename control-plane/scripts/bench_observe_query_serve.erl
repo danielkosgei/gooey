@@ -50,7 +50,8 @@ main() ->
     {ok, {Conn, _Pool}} = control_plane@persistence@db:start_stoppable(Config),
     Port = env_int("BENCH_PORT", 4700),
     {ok, {_Owner, Port}} =
-        control_plane@observe@http:listen(Conn, {config, <<"127.0.0.1">>, Port}),
+        control_plane@observe@http:listen(Conn, gleam@erlang@process:new_subject(),
+                                             {config, <<"127.0.0.1">>, Port, none}),
     io:format("observe query API on 127.0.0.1:~p~n", [Port]),
     wait_for_stop(os:getenv("BENCH_STOP_FILE")).
 
